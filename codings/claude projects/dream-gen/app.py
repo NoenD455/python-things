@@ -98,16 +98,14 @@ class LossPlot:
         c.create_text(W - P - 4, P, anchor="ne", text=f"latest {latest[1]:.5f}")
 
 
-def load_folder(folder, q):
-    """Loads every image in a folder as RGB, center-cropped and resized to 64x64."""
-    files = sorted(f for f in os.listdir(folder)
-                   if os.path.splitext(f)[1].lower() in IMAGE_EXTS)
+def load_images(paths, q):
+    """Loads a list of image file paths as RGB, center-cropped and resized to 64x64."""
     out = []
-    for name in files:
+    for p in paths:
         try:
-            im = Image.open(os.path.join(folder, name)).convert("RGB")
+            im = Image.open(p).convert("RGB")
         except Exception as e:
-            q.put(("data_status", f"skipped {name}: {e}"))
+            q.put(("data_status", f"skipped {os.path.basename(p)}: {e}"))
             continue
         w, h = im.size
         s = min(w, h)
@@ -116,9 +114,15 @@ def load_folder(folder, q):
         out.append(np.asarray(im.resize((RES, RES), Image.LANCZOS), dtype=np.uint8))
     if not out:
         q.put(("data", None))
-        q.put(("data_status", "no readable images found in that folder"))
+        q.put(("data_status", "no readable images were loaded"))
         return
     q.put(("data", np.stack(out)))
+
+
+def folder_paths(folder):
+    """Returns full paths of every supported image file in a folder, sorted by name."""
+    return [os.path.join(folder, f) for f in sorted(os.listdir(folder))
+            if os.path.splitext(f)[1].lower() in IMAGE_EXTS]
 
 
 # ---------- background work (no Tk calls in here) ----------
@@ -371,7 +375,10 @@ class App:
     def build_dataset(self, f):
         ttk.Label(f, text="Pick a folder of images (png, jpg, bmp, gif, webp, tiff). "
                           "Each one is center-cropped and resized to 64x64.").pack(anchor="w")
-        ttk.Button(f, text="Choose folder...", command=self.choose_folder).pack(anchor="w", pady=6)
+        bar = ttk.Frame(f)
+        bar.pack(anchor="w", pady=6)
+        ttk.Button(bar, text="Choose folder...", command=self.choose_folder).pack(side="left")
+        ttk.Button(bar, text="Choose images...", command=self.choose_images).pack(side="left", padx=6)
         self.data_status = ttk.Label(f, text="No dataset loaded")
         self.data_status.pack(anchor="w")
         self.data_label = ttk.Label(f)
@@ -381,8 +388,23 @@ class App:
         folder = filedialog.askdirectory()
         if not folder:
             return
-        self.data_status.config(text="Loading...")
-        threading.Thread(target=load_folder, args=(folder, self.q), daemon=True).start()
+        paths = folder_paths(folder)
+        self.load_paths(paths)
+
+    def choose_images(self):
+        files = filedialog.askopenfilenames(
+            title="Select images",
+            filetypes=[("Images", " ".join("*" + e for e in sorted(IMAGE_EXTS))),
+                       ("All files", "*.*")])
+        if not files:
+            return
+        self.load_paths(list(files))
+
+    def load_paths(self, paths):
+        if not paths:
+            return self.data_status.config(text="No image files found")
+        self.data_status.config(text=f"Loading {len(paths)} files...")
+        threading.Thread(target=load_images, args=(paths, self.q), daemon=True).start().start()
 
     def on_data(self, arr):
         if arr is None:
