@@ -32,7 +32,6 @@ class LossPlot:
                           highlightthickness=1, highlightbackground="gray")
         self.c.pack(anchor="w", pady=(0, 6))
         self.draw([])
-    
     def draw(self, pts):
         c, W, H, P = self.c, self.W, self.H, self.P
         c.delete("all")
@@ -55,7 +54,7 @@ class LossPlot:
         c.create_text(W - P, H - 10, anchor="e", text=f"step {latest[0]}")
         c.create_text(W - P - 4, P, anchor="ne", text=f"latest {latest[1]:.5f}")
 
-def load_images(paths, q, width, height, class_idx):
+def load_images(paths, q, width, height, class_idx, crop=True):
     out = []
     for p in paths:
         try:
@@ -63,11 +62,20 @@ def load_images(paths, q, width, height, class_idx):
         except Exception as e:
             q.put(("data_status", f"skipped {os.path.basename(p)}: {e}"))
             continue
-        w, h = im.size
-        s = min(w, h)
-        left, top = (w - s) // 2, (h - s) // 2
-        im = im.crop((left, top, left + s, top + s))
-        out.append((np.asarray(im.resize((width, height), Image.LANCZOS), dtype=np.uint8), class_idx))
+        
+        if crop:
+            # 1:1 center crop then resize
+            w, h = im.size
+            s = min(w, h)
+            left, top = (w - s) // 2, (h - s) // 2
+            im = im.crop((left, top, left + s, top + s))
+            im = im.resize((width, height), Image.LANCZOS)
+        else:
+            # Stretch to fit using NEAREST
+            im = im.resize((width, height), Image.NEAREST)
+        
+        out.append((np.asarray(im, dtype=np.uint8), class_idx))
+    
     if not out:
         q.put(("data", None))
         q.put(("data_status", "no readable images were loaded"))
@@ -232,6 +240,7 @@ class App:
         self.coordconv_var = tk.BooleanVar(value=True)
         self.embed_t_var = tk.BooleanVar(value=True)
         self.show_process_var = tk.BooleanVar(value=False)
+        self.crop_mode_var = tk.BooleanVar(value=True)  # True = 1:1 crop, False = stretch
         
         # Settings fields
         settings_fields = [
@@ -395,27 +404,35 @@ class App:
     # ----- Dataset tab -----
     def build_dataset(self, f):
         ttk.Label(f, text="Manage classes and load images for each class.").pack(anchor="w")
-        
+    
         # Class management
         class_frame = ttk.Frame(f)
         class_frame.pack(anchor="w", pady=6)
-        
+    
         ttk.Label(class_frame, text="Class:").pack(side="left")
         self.class_var = tk.StringVar(value=self.classes[0])
         self.class_dropdown = ttk.Combobox(class_frame, textvariable=self.class_var, 
-                                          values=self.classes, state="readonly", width=15)
+                                      values=self.classes, state="readonly", width=15)
         self.class_dropdown.pack(side="left", padx=4)
-        
+    
         ttk.Button(class_frame, text="+", width=3, command=self.add_class).pack(side="left", padx=2)
         ttk.Button(class_frame, text="-", width=3, command=self.remove_class).pack(side="left", padx=2)
         ttk.Button(class_frame, text="Rename", command=self.rename_class).pack(side="left", padx=2)
-        
+    
+        # Resize mode option
+        mode_frame = ttk.Frame(f)
+        mode_frame.pack(anchor="w", pady=4)
+        ttk.Radiobutton(mode_frame, text="1:1 center-crop + resize (preserves aspect ratio)", 
+                   variable=self.crop_mode_var, value=True).pack(anchor="w")
+        ttk.Radiobutton(mode_frame, text="Stretch to fit (NEAREST, no cropping)", 
+                   variable=self.crop_mode_var, value=False).pack(anchor="w")
+    
         # Image loading
         bar = ttk.Frame(f)
         bar.pack(anchor="w", pady=6)
         ttk.Button(bar, text="Choose folder...", command=self.choose_folder).pack(side="left")
         ttk.Button(bar, text="Choose images...", command=self.choose_images).pack(side="left", padx=6)
-        
+    
         self.data_status = ttk.Label(f, text="No dataset loaded")
         self.data_status.pack(anchor="w")
         self.data_label = ttk.Label(f)
@@ -468,33 +485,41 @@ class App:
     def load_paths(self, paths):
         if not paths:
             return self.data_status.config(text="No image files found")
-        
+    
         current_class = self.class_var.get()
         class_idx = self.classes.index(current_class)
-        
+    
         self.data_status.config(text=f"Loading {len(paths)} files for class '{current_class}'...")
         width = int(self.vars["width"].get())
         height = int(self.vars["height"].get())
-        threading.Thread(target=load_images, args=(paths, self.q, width, height, class_idx), 
-                        daemon=True).start()
+        crop = self.crop_mode_var.get()
+        threading.Thread(target=load_images, args=(paths, self.q, width, height, class_idx, crop), 
+                    daemon=True).start()
     
     def on_data(self, new_data):
         if new_data is None: 
             return self.data_status.config(text="No images loaded")
+    
+        # Get the class index of the new data
+        new_class_idx = new_data[0][1]
+    
+        # Remove existing data for this class (overwrite behavior)
+        self.data = [d for d in self.data if d[1] != new_class_idx]
+    
+        # Add the new data
         self.data.extend(new_data)
     
         # Show preview
         if len(self.data) > 0:
             idx = np.random.default_rng(0).choice(len(self.data), min(16, len(self.data)), replace=False)
             preview = [self.data[i][0] for i in idx]
-            
+        
             # Ensure all preview images have the same shape
             target_h = int(self.vars["height"].get())
             target_w = int(self.vars["width"].get())
             resized_preview = []
             for img in preview:
                 if img.shape[0] != target_h or img.shape[1] != target_w:
-                    # Resize to current settings
                     pil_img = Image.fromarray(img)
                     pil_img = pil_img.resize((target_w, target_h), Image.LANCZOS)
                     resized_preview.append(np.asarray(pil_img, dtype=np.uint8))

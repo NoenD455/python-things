@@ -28,6 +28,37 @@ def get_coordconv_grid(batch_size, height, width, device):
     yy = yy.unsqueeze(0).repeat(batch_size, 1, 1, 1)
     return torch.cat([xx, yy], dim=1)
 
+def load_images(paths, q, width, height, class_idx, mode="crop"):
+    """
+    mode: "crop" for 1:1 center crop + resize, "nearest" for direct nearest resize
+    """
+    out = []
+    for p in paths:
+        try:
+            im = Image.open(p).convert("RGB")
+        except Exception as e:
+            q.put(("data_status", f"skipped {os.path.basename(p)}: {e}"))
+            continue
+        
+        if mode == "crop":
+            # 1:1 center crop then resize
+            w, h = im.size
+            s = min(w, h)
+            left, top = (w - s) // 2, (h - s) // 2
+            im = im.crop((left, top, left + s, top + s))
+            im = im.resize((width, height), Image.LANCZOS)
+        else:
+            # Direct nearest resize (no cropping)
+            im = im.resize((width, height), Image.NEAREST)
+        
+        out.append((np.asarray(im, dtype=np.uint8), class_idx))
+    
+    if not out:
+        q.put(("data", None, class_idx))
+        q.put(("data_status", "no readable images were loaded"))
+        return
+    q.put(("data", out, class_idx))
+ 
 # --- Building Blocks ---
 class adaGN(nn.Module):
     """Adaptive Group Normalization for class conditioning"""
