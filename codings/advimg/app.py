@@ -751,37 +751,56 @@ class App:
     def open_extras(self):
         win = tk.Toplevel(self.root)
         win.title("Inference Augmentation")
-        win.geometry("300x400")
-        
+        win.geometry("350x450")
+    
         frame = ttk.Frame(win, padding=10)
         frame.pack(fill="both", expand=True)
-        
+    
         fields = [
             ("zoom", "Zoom amount", 0.0, 2.0),
             ("rot", "Rotation (deg)", -180.0, 180.0),
             ("off_x", "Offset X", -1.0, 1.0),
-            ("off_y", "Offset Y", -1.0,1.0),
+            ("off_y", "Offset Y", -1.0, 1.0),
             ("color", "Color shift", -1.0, 1.0),
             ("hflip", "H-flip", 0.0, 1.0),
             ("vflip", "V-flip", 0.0, 1.0),
         ]
-        
+    
+        # Store StringVars for display
+        self.inf_aug_display_vars = {}
+    
         for r, (key, label, from_, to) in enumerate(fields):
             ttk.Label(frame, text=label).grid(row=r, column=0, sticky="w", pady=4)
+        
+            # Create StringVar for formatted display
+            display_var = tk.StringVar(value=f"{self.inf_aug_vars[key].get():.2f}")
+            self.inf_aug_display_vars[key] = display_var
+        
+            # Create slider
             scale = ttk.Scale(frame, from_=from_, to=to, 
-                            variable=self.inf_aug_vars[key], orient="horizontal")
+                            variable=self.inf_aug_vars[key], orient="horizontal",
+                            command=lambda val, k=key: self.update_aug_display(k, float(val)))
             scale.grid(row=r, column=1, padx=4, sticky="ew")
-            val_label = ttk.Label(frame, textvariable=self.inf_aug_vars[key])
+        
+            # Display label with formatted value
+            val_label = ttk.Label(frame, textvariable=display_var, width=8)
             val_label.grid(row=r, column=2, padx=4)
-        
+    
         frame.columnconfigure(1, weight=1)
-        
+    
         def reset_all():
             for key in self.inf_aug_vars:
                 self.inf_aug_vars[key].set(0.0)
-        
+                if key in self.inf_aug_display_vars:
+                    self.inf_aug_display_vars[key].set("0.00")
+    
         ttk.Button(frame, text="Reset all to 0", command=reset_all).grid(
             row=len(fields), column=0, columnspan=3, pady=10)
+
+    def update_aug_display(self, key, value):
+        """Update the display label with formatted value"""
+        if hasattr(self, 'inf_aug_display_vars') and key in self.inf_aug_display_vars:
+            self.inf_aug_display_vars[key].set(f"{value:.2f}")
     
     def run_sample(self):
         if self.ema_model is None:
