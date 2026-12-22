@@ -14,8 +14,9 @@ import imageio
 from model import (SmallUNet, solve_ode_fixed, solve_ode_ar, to_tensor_video, n_params)
 
 VIDEO_EXTS = {".mp4", ".avi", ".mov", ".mkv", ".gif", ".webm"}
+INTERP_METHODS = {"Nearest": Image.NEAREST, "Bilinear": Image.BILINEAR, "Lanczos": Image.LANCZOS}
 
-def grid_video(vid_tensor, ncols=4, scale=2, channels_per_frame=1):
+def grid_video(vid_tensor, ncols=4, scale=2):
     F, C, H, W = vid_tensor.shape
     if C == 1:
         vid_tensor = vid_tensor.repeat(1, 3, 1, 1)
@@ -103,9 +104,11 @@ class LossPlot:
         c.create_text(W - P, H - 10, anchor="e", text=f"step {latest[0]}")
         c.create_text(W - P - 4, P, anchor="ne", text=f"latest {latest[1]:.5f}")
 
-def load_videos(paths, q, width, height, frames, stride, channels_per_frame, class_idx):
+def load_videos(paths, q, width, height, frames, stride, channels_per_frame, class_idx, crop=True, interp="Lanczos"):
     out = []
     mode = "RGB" if channels_per_frame == 3 else "L"
+    interp_method = INTERP_METHODS.get(interp, Image.LANCZOS)
+    
     for p in paths:
         try:
             reader = imageio.get_reader(p)
@@ -117,7 +120,6 @@ def load_videos(paths, q, width, height, frames, stride, channels_per_frame, cla
                 pass
             reader.close()
             
-            # Apply stride to the full video to save memory
             all_frames = all_frames[::stride]
             
             if len(all_frames) < frames:
@@ -132,7 +134,12 @@ def load_videos(paths, q, width, height, frames, stride, channels_per_frame, cla
                     frame = frame[..., :3]
                 
                 pil_img = Image.fromarray(frame).convert(mode)
-                pil_img = pil_img.resize((width, height), Image.LANCZOS)
+                if crop:
+                    w, h = pil_img.size
+                    s = min(w, h)
+                    left, top = (w - s) // 2, (h - s) // 2
+                    pil_img = pil_img.crop((left, top, left + s, top + s))
+                pil_img = pil_img.resize((width, height), interp_method)
                 
                 arr = np.asarray(pil_img, dtype=np.uint8)
                 if channels_per_frame == 1:
@@ -140,7 +147,6 @@ def load_videos(paths, q, width, height, frames, stride, channels_per_frame, cla
                     
                 vid_data.append(arr)
                 
-            # Stack the ENTIRE video into one array: shape (N, H, W, C)
             full_video = np.stack(vid_data)
             out.append((full_video, class_idx))
             
@@ -184,28 +190,31 @@ def train_worker(cfg, model, ema_model, data, q, stop):
                 q.put(("log", f"stopped at step {step - 1}"))
                 break
                 
-            # 1. Sample random videos
             indices = rng.integers(0, len(data), cfg["batch"])
             
-            # 2. For each video, sample a random contiguous 7-frame window
             batch_clips = []
             for i in indices:
-                full_vid = data[i][0] # Shape: (N, H, W, C)
+                full_vid = data[i][0]
                 N = full_vid.shape[0]
-                
                 if N <= num_frames:
                     start = 0
                 else:
                     start = rng.integers(0, N - num_frames + 1)
-                    
                 clip = full_vid[start : start + num_frames]
                 batch_clips.append(clip)
                 
-            # 3. Stack and convert to tensor: (B, num_frames, H, W, C) -> (B, C*num_frames, H, W)
             x0 = to_tensor_video(np.stack(batch_clips))
             B = x0.shape[0]
             
             class_idx = torch.tensor([data[i][1] for i in indices], device=x0.device, dtype=torch.long)
+            
+            # CFG Dropout
+            if cfg["num_classes"] > 1 and cfg["cfg_dropout"] > 0:
+                non_none_mask = class_idx != 0
+                if non_none_mask.any():
+                    dropout_mask = torch.rand(B, device=x0.device) < cfg["cfg_dropout"]
+                    dropout_mask = dropout_mask & non_none_mask
+                    class_idx = torch.where(dropout_mask, torch.full_like(class_idx, cfg["num_classes"]), class_idx)
 
             if cfg["mode"] == "fixed":
                 t = torch.rand(B, device=x0.device)
@@ -216,7 +225,7 @@ def train_worker(cfg, model, ema_model, data, q, stop):
                 pred_v = model(x_t, t, class_idx=class_idx)
                 loss = loss_fn(pred_v, target_v)
                 
-            else:  # autoregressive (Diffusion Forcing)
+            else:
                 x_target = x0[:, -C_pf:]
                 x_ctx = x0[:, :-C_pf]
                 
@@ -282,6 +291,7 @@ def train_worker(cfg, model, ema_model, data, q, stop):
         q.put(("log", "training finished"))
     except Exception as e:
         q.put(("log", f"error: {e}"))
+
 def sample_worker(model, cfg, q):
     try:
         C_pf = cfg["channels_per_frame"]
@@ -291,16 +301,31 @@ def sample_worker(model, cfg, q):
         inf_steps = cfg["df_steps"] if cfg["mode"] == "autoregressive" else cfg["inf_steps"]
         inf_stoch = cfg["df_stoch"] if cfg["mode"] == "autoregressive" else cfg["stoch"]
         
+        def cb_fixed(i, x_curr):
+            # Always update text status
+            q.put(("step_status", f"Denoising step {i+1}/{inf_steps}...", cfg["mode"]))
+            # Only send tensor if preview is enabled
+            if cfg["show_process"]:
+                reshaped = x_curr.view(num_frames, C_pf, H, W)
+                q.put(("step", i, reshaped, cfg["mode"], inf_steps))
+                
+        def cb_ar(k, buffer):
+            # Always update text status
+            q.put(("step_status", f"Generating frame {k+1}/{cfg['frames_to_generate']}...", cfg["mode"]))
+            # Only send tensor if preview is enabled
+            if cfg["show_process"]:
+                q.put(("step", k, buffer, cfg["mode"], cfg["frames_to_generate"]))
+
         if cfg["mode"] == "fixed":
             init = torch.randn(1, C_pf * num_frames, H, W)
             final = solve_ode_fixed(model, init, steps=inf_steps, solver=cfg["solver"], stoch=inf_stoch,
                                     class_idx=torch.tensor([cfg["class_idx"]]), cfg_scale=cfg["cfg_scale"],
-                                    uncond_class_idx=model.num_classes)
+                                    uncond_class_idx=model.num_classes, callback=cb_fixed)
             final = final.view(num_frames, C_pf, H, W)
         else:
             final = solve_ode_ar(model, frames_to_gen=cfg["frames_to_generate"], context_frames=num_frames - 1, 
                                  steps=inf_steps, H=H, W=W, channels_per_frame=C_pf, stoch=inf_stoch,
-                                 df_inf_sigma=cfg["df_inf_sigma"],
+                                 df_inf_sigma=cfg["df_inf_sigma"], callback=cb_ar,
                                  solver=cfg["solver"], class_idx=torch.tensor([cfg["class_idx"]]), 
                                  cfg_scale=cfg["cfg_scale"], uncond_class_idx=model.num_classes)
             final = final.view(cfg["frames_to_generate"], C_pf, H, W)
@@ -323,12 +348,14 @@ class App:
         self.ema_model = None
         self.thread = None
         self.loss_hist = []
+        self.generated_frames = []
 
         settings_fields = [
             ("base_ch", "Base channels", "32"), ("width", "Image width", "32"),
             ("height", "Image height", "32"), ("channels_per_frame", "Channels per frame (1 or 3)", "1"),
             ("frames", "Frames (Fixed) / Window Size (AR)", "7"), 
             ("df_train_sigma", "DF Noise Sigma (Train)", "0.5"),
+            ("cfg_dropout", "CFG Dropout", "0.1"),
             ("w_l1", "Loss weight L1", "0.0"), ("w_l2", "Loss weight L2", "1.0"),
             ("lr", "Learning rate", "0.001"), ("batch", "Batch size", "4"),
             ("steps", "Training steps", "3000"), ("preview", "Preview every N steps", "250"),
@@ -337,8 +364,10 @@ class App:
         for key, _, default in settings_fields:
             self.vars[key] = tk.StringVar(value=default)
 
-        # Moved to Dataset tab
         self.vars["frame_stride"] = tk.StringVar(value="1")
+        self.crop_mode_var = tk.BooleanVar(value=True)
+        self.interp_var = tk.StringVar(value="Lanczos")
+        self.show_process_var = tk.BooleanVar(value=False)
 
         self.mode_var = tk.StringVar(value="fixed")
         self.coordconv_var = tk.BooleanVar(value=False)
@@ -394,6 +423,7 @@ class App:
             height=int(v["height"].get()), channels_per_frame=int(v["channels_per_frame"].get()),
             frames=int(v["frames"].get()),
             df_train_sigma=float(v["df_train_sigma"].get()),
+            cfg_dropout=float(v["cfg_dropout"].get()),
             w_l1=float(v["w_l1"].get()), w_l2=float(v["w_l2"].get()),
             lr=float(v["lr"].get()), batch=int(v["batch"].get()),
             steps=int(v["steps"].get()), preview=int(v["preview"].get()),
@@ -420,7 +450,8 @@ class App:
             frames=int(v["frames"].get()),
             width=int(v["width"].get()), height=int(v["height"].get()),
             class_idx=self.class_var_inf.get(),
-            mode=self.mode_var.get()
+            mode=self.mode_var.get(),
+            show_process=self.show_process_var.get()
         )
         if d["inf_steps"] < 1: raise ValueError("inference steps must be at least 1")
         return d
@@ -428,11 +459,20 @@ class App:
     def build_dataset(self, f):
         ttk.Label(f, text="Manage classes and load videos/GIFs for each class.").pack(anchor="w")
         
-        # Added Frame Stride here
         stride_frame = ttk.Frame(f)
         stride_frame.pack(anchor="w", pady=6)
         ttk.Label(stride_frame, text="Frame Stride (subsample frames):").pack(side="left")
         ttk.Entry(stride_frame, textvariable=self.vars["frame_stride"], width=6).pack(side="left", padx=6)
+
+        mode_frame = ttk.Frame(f)
+        mode_frame.pack(anchor="w", pady=4)
+        ttk.Radiobutton(mode_frame, text="1:1 center-crop + resize", variable=self.crop_mode_var, value=True).pack(anchor="w")
+        ttk.Radiobutton(mode_frame, text="Stretch to fit", variable=self.crop_mode_var, value=False).pack(anchor="w")
+
+        interp_frame = ttk.Frame(f)
+        interp_frame.pack(anchor="w", pady=4)
+        ttk.Label(interp_frame, text="Resize interpolation:").pack(side="left")
+        ttk.Combobox(interp_frame, textvariable=self.interp_var, values=["Nearest", "Bilinear", "Lanczos"], state="readonly", width=10).pack(side="left", padx=6)
 
         class_frame = ttk.Frame(f)
         class_frame.pack(anchor="w", pady=6)
@@ -493,8 +533,10 @@ class App:
         frames = int(self.vars["frames"].get())
         stride = int(self.vars["frame_stride"].get())
         channels_per_frame = int(self.vars["channels_per_frame"].get())
+        crop = self.crop_mode_var.get()
+        interp = self.interp_var.get()
         
-        threading.Thread(target=load_videos, args=(paths, self.q, width, height, frames, stride, channels_per_frame, class_idx), daemon=True).start()
+        threading.Thread(target=load_videos, args=(paths, self.q, width, height, frames, stride, channels_per_frame, class_idx, crop, interp), daemon=True).start()
 
     def on_data(self, new_data):
         print(f"[DATA] Loaded {len(new_data) if new_data else 0} videos")
@@ -526,7 +568,7 @@ class App:
             ("base_ch", "Base channels", "32"), ("width", "Image width", "32"),
             ("height", "Image height", "32"), ("channels_per_frame", "Channels per frame", "1"),
             ("frames", "Frames (Fixed) / Window (AR)", "7"),
-            ("df_train_sigma", "DF Noise Sigma (Train)", "0.5"),
+            ("df_train_sigma", "DF Noise Sigma (Train)", "0.5"), ("cfg_dropout", "CFG Dropout", "0.1"),
             ("w_l1", "Loss weight L1", "0.0"), ("w_l2", "Loss weight L2", "1.0"),
             ("lr", "Learning rate", "0.001"), ("batch", "Batch size", "4"),
             ("steps", "Training steps", "3000"), ("preview", "Preview every N steps", "250"),
@@ -675,7 +717,7 @@ class App:
         self.plot.draw(self.loss_hist)
         
     def on_preview(self, vid_tensor):
-        pil_img = grid_video(vid_tensor, ncols=4, scale=2, channels_per_frame=vid_tensor.shape[1])
+        pil_img = grid_video(vid_tensor, ncols=4, scale=2)
         from PIL import ImageTk
         photo = ImageTk.PhotoImage(pil_img)
         self.preview_label.configure(image=photo)
@@ -716,10 +758,13 @@ class App:
         ttk.Separator(right, orient="horizontal").pack(fill="x", pady=8)
         ttk.Label(right, text="Frames to generate (AR mode):").pack(anchor="w")
         ttk.Entry(right, textvariable=self.vars["frames_to_generate"], width=8).pack(anchor="w")
+        
+        ttk.Checkbutton(right, text="Show generation process", variable=self.show_process_var).pack(anchor="w", pady=(10, 0))
 
         bar = ttk.Frame(f)
         bar.pack(anchor="w", pady=10)
         ttk.Button(bar, text="Generate Video", command=self.run_sample).pack(side="left")
+        ttk.Button(bar, text="Save as GIF/MP4", command=self.save_video).pack(side="left", padx=6)
         
         self.player_controls = ttk.Frame(f)
         self.player_controls.pack(anchor="w")
@@ -728,7 +773,11 @@ class App:
 
         self.inf_status = ttk.Label(f, text="")
         self.inf_status.pack(anchor="w", pady=4)
+        
+        self.step_label = ttk.Label(f, text="")
+        self.step_label.pack(anchor="w")
 
+        # Removed the separate "Generation Preview" canvas to save space
         ttk.Label(f, text="Generated Video:").pack(anchor="w", pady=(8, 0))
         self.video_player = VideoPlayer(f)
 
@@ -748,7 +797,28 @@ class App:
         
         self.inf_status.config(text=f"sampling with {cfg['solver']} solver...")
         self.video_player.pause()
+        self.generated_frames = []
         threading.Thread(target=sample_worker, args=(self.ema_model, cfg, self.q), daemon=True).start()
+
+    def on_step_status(self, text, mode):
+        self.step_label.config(text=text)
+
+    def on_step(self, i, tensor, mode, total):
+        if tensor.dim() == 5:
+            tensor = tensor.squeeze(0)
+            
+        # Convert tensor to PIL frames and load directly into the video player
+        F_frames, C, H, W = tensor.shape
+        pil_frames = []
+        for idx in range(F_frames):
+            frame = tensor[idx]
+            if C == 1:
+                frame = frame.repeat(3, 1, 1)
+            img_np = ((frame.clamp(-1, 1) + 1) * 127.5).round().byte().permute(1, 2, 0).cpu().numpy()
+            pil_img = Image.fromarray(img_np).resize((W * 4, H * 4), Image.NEAREST)
+            pil_frames.append(pil_img)
+            
+        self.video_player.load(pil_frames)
 
     def on_final(self, vid_tensor):
         F_frames, C, H, W = vid_tensor.shape
@@ -761,8 +831,22 @@ class App:
             pil_img = Image.fromarray(img_np).resize((W * 4, H * 4), Image.NEAREST)
             pil_frames.append(pil_img)
             
+        self.generated_frames = pil_frames
         self.video_player.load(pil_frames)
         self.inf_status.config(text="generation complete")
+        self.step_label.config(text="")
+
+    def save_video(self):
+        if not self.generated_frames:
+            return messagebox.showwarning("Warning", "Generate a video first")
+        path = filedialog.asksaveasfilename(defaultextension=".gif", filetypes=[("GIF", "*.gif"), ("MP4", "*.mp4")])
+        if not path: return
+        try:
+            frames_np = [np.asarray(f) for f in self.generated_frames]
+            imageio.mimsave(path, frames_np, fps=10)
+            self.inf_status.config(text=f"Video saved to {path}")
+        except Exception as e:
+            self.inf_status.config(text=f"Save error: {e}")
 
     def on_status(self, text): 
         print(f"[STATUS] {text}")

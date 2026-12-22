@@ -72,8 +72,6 @@ class SmallUNet(nn.Module):
         self.embed_timesteps = embed_timesteps
         self.num_classes = num_classes
         self.use_aug_cond = use_aug_cond
-        
-        # AR mode always uses adaGN for sigma conditioning
         self.use_adagn = num_classes > 1 or mode == "autoregressive" 
 
         in_ch = channels_per_frame * frames + (2 if use_coordconv else 0)
@@ -91,7 +89,6 @@ class SmallUNet(nn.Module):
         self.dec1_res2 = ResBlock(c1 * 2, self.use_adagn)
         self.final_proj = nn.Conv2d(c1 * 2, c1, 1)
         
-        # AR outputs only the target frame (C channels), Fixed outputs all frames
         out_ch = channels_per_frame if mode == "autoregressive" else channels_per_frame * frames
         self.final_conv = nn.Conv2d(c1, out_ch, 3, padding=1)
 
@@ -198,7 +195,7 @@ def solve_ode_fixed(model, x1, steps, solver="Euler", stoch=0.0, callback=None,
 
 @torch.no_grad()
 def solve_ode_ar(model, frames_to_gen, context_frames, steps, H, W, channels_per_frame, 
-                 solver="Euler", stoch=0.0, df_inf_sigma=0.0,
+                 solver="Euler", stoch=0.0, df_inf_sigma=0.0, callback=None,
                  class_idx=None, cfg_scale=1.0, uncond_class_idx=None, aug=None, device='cpu'):
     B = 1 
     buffer = torch.zeros(B, frames_to_gen, channels_per_frame, H, W, device=device)
@@ -239,5 +236,7 @@ def solve_ode_ar(model, frames_to_gen, context_frames, steps, H, W, channels_per
             t += dt
             
         buffer[:, k] = x_t.clamp(-1, 1)
+        if callback:
+            callback(k, buffer.clone())
         
     return buffer.clamp(-1, 1)
