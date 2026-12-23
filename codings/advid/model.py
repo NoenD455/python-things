@@ -99,16 +99,18 @@ class SmallUNet(nn.Module):
         total_params = sum(4 * ch for ch in self.resblock_channels)
 
         if self.use_adagn:
-            # Class embedding for both modes
-            self.class_emb = nn.Embedding(num_classes + 1, c1)
-            self.class_mlp = nn.Sequential(
-                nn.Linear(c1, c1 * 4), nn.SiLU(), nn.Linear(c1 * 4, total_params)
-            )
-            
-            # In autoregressive mode, also condition on sigma
             if mode == "autoregressive":
+                self.class_emb = nn.Embedding(num_classes + 1, c1)
+                self.class_mlp = nn.Sequential(
+                    nn.Linear(c1, c1 * 4), nn.SiLU(), nn.Linear(c1 * 4, total_params)
+                )
                 self.sigma_mlp = nn.Sequential(
                     nn.Linear(frames, c1), nn.SiLU(), nn.Linear(c1, total_params)
+                )
+            else:
+                self.class_emb = nn.Embedding(num_classes + 1, c1)
+                self.class_mlp = nn.Sequential(
+                    nn.Linear(c1, c1 * 4), nn.SiLU(), nn.Linear(c1 * 4, total_params)
                 )
 
         if use_aug_cond:
@@ -139,18 +141,15 @@ class SmallUNet(nn.Module):
         adagn_params_list = None
         if self.use_adagn:
             if self.mode == "autoregressive":
-                # Combine class and sigma conditioning
                 if class_idx is None:
                     class_idx = torch.zeros(x.size(0), device=x.device, dtype=torch.long)
                 if sigma is None:
                     sigma = torch.zeros(x.size(0), self.frames, device=x.device)
-                
                 class_emb = self.class_emb(class_idx)
                 class_params = self.class_mlp(class_emb)
                 sigma_params = self.sigma_mlp(sigma)
                 adagn_flat = class_params + sigma_params
             else:
-                # Fixed mode: only class conditioning
                 if class_idx is None:
                     class_idx = torch.zeros(x.size(0), device=x.device, dtype=torch.long)
                 class_emb = self.class_emb(class_idx)
@@ -184,25 +183,68 @@ def solve_ode_fixed(model, x1, steps, solver="Euler", stoch=0.0, callback=None,
                     class_idx=None, cfg_scale=1.0, uncond_class_idx=None, aug=None):
     use_cfg = cfg_scale > 1.0 and uncond_class_idx is not None and model.num_classes > 1
     dt = -1.0 / steps
-    t = 1.0
-    x = x1
 
-    for i in range(steps):
+    def get_v(x, t):
         t_tensor = torch.full((x.size(0),), t, device=x.device)
         if use_cfg:
             v_cond = model(x, t_tensor, class_idx=class_idx, aug=aug)
             uncond_idx = torch.full((x.size(0),), uncond_class_idx, device=x.device, dtype=torch.long)
             v_uncond = model(x, t_tensor, class_idx=uncond_idx, aug=aug)
-            v = v_uncond + cfg_scale * (v_cond - v_uncond)
+            return v_uncond + cfg_scale * (v_cond - v_uncond)
         else:
-            v = model(x, t_tensor, class_idx=class_idx, aug=aug)
-        x = x + v * dt
-        if stoch > 0.0 and i < steps - 1:
-            x = x + stoch * math.sqrt(abs(dt)) * torch.randn_like(x)
-        t += dt
-        if callback:
-            callback(i, x.clamp(-1, 1))
+            return model(x, t_tensor, class_idx=class_idx, aug=aug)
+
+    t = 1.0
+    x = x1
+
+    if solver == "Euler":
+        for i in range(steps):
+            v = get_v(x, t)
+            x = x + v * dt
+            if stoch > 0.0 and i < steps - 1:
+                x = x + stoch * math.sqrt(abs(dt)) * torch.randn_like(x)
+            t += dt
+            if callback:
+                callback(i, x.clamp(-1, 1))
+    elif solver == "Midpoint":
+        for i in range(steps):
+            v1 = get_v(x, t)
+            x_mid = x + 0.5 * dt * v1
+            v2 = get_v(x_mid, t + 0.5 * dt)
+            x = x + dt * v2
+            if stoch > 0.0 and i < steps - 1:
+                x = x + stoch * math.sqrt(abs(dt)) * torch.randn_like(x)
+            t += dt
+            if callback:
+                callback(i, x.clamp(-1, 1))
+    elif solver == "Heun":
+        for i in range(steps):
+            v1 = get_v(x, t)
+            x_pred = x + dt * v1
+            v2 = get_v(x_pred, t + dt)
+            x = x + 0.5 * dt * (v1 + v2)
+            if stoch > 0.0 and i < steps - 1:
+                x = x + stoch * math.sqrt(abs(dt)) * torch.randn_like(x)
+            t += dt
+            if callback:
+                callback(i, x.clamp(-1, 1))
+    elif solver == "RK4":
+        for i in range(steps):
+            k1 = get_v(x, t)
+            k2 = get_v(x + 0.5 * dt * k1, t + 0.5 * dt)
+            k3 = get_v(x + 0.5 * dt * k2, t + 0.5 * dt)
+            k4 = get_v(x + dt * k3, t + dt)
+            x = x + (dt / 6.0) * (k1 + 2 * k2 + 2 * k3 + k4)
+            if stoch > 0.0 and i < steps - 1:
+                x = x + stoch * math.sqrt(abs(dt)) * torch.randn_like(x)
+            t += dt
+            if callback:
+                callback(i, x.clamp(-1, 1))
+    else:
+        raise ValueError(f"Unknown solver: {solver}")
+
     return x.clamp(-1, 1)
+
 
 @torch.no_grad()
 def solve_ode_ar(model, frames_to_gen, context_frames, steps, H, W, channels_per_frame,
@@ -213,34 +255,79 @@ def solve_ode_ar(model, frames_to_gen, context_frames, steps, H, W, channels_per
     use_cfg = cfg_scale > 1.0 and uncond_class_idx is not None and model.num_classes > 1
 
     for k in range(frames_to_gen):
-        x_t = torch.randn(B, channels_per_frame, H, W, device=device)
-        dt = -1.0 / steps
-        t = 1.0
-        for i in range(steps):
-            ctx_start = max(0, k - context_frames)
-            ctx_len = k - ctx_start
-            x_ctx = buffer[:, ctx_start:k].reshape(B, -1, H, W) if ctx_len > 0 else torch.zeros(B, ctx_len * channels_per_frame, H, W, device=device)
-            if ctx_len < context_frames:
-                pad = torch.zeros(B, (context_frames - ctx_len) * channels_per_frame, H, W, device=device)
-                x_ctx = torch.cat([pad, x_ctx], dim=1)
-            if df_inf_sigma > 0.0:
-                noise_ctx = torch.randn_like(x_ctx)
-                x_ctx = x_ctx + df_inf_sigma * noise_ctx
-            x_in = torch.cat([x_ctx, x_t], dim=1)
-            sigma_ctx = torch.full((B, context_frames), df_inf_sigma, device=device)
+        # Build context (fixed during inner ODE solve)
+        ctx_start = max(0, k - context_frames)
+        ctx_len = k - ctx_start
+        if ctx_len > 0:
+            x_ctx = buffer[:, ctx_start:k].reshape(B, -1, H, W)
+        else:
+            x_ctx = torch.zeros(B, 0, H, W, device=device)
+        if ctx_len < context_frames:
+            pad = torch.zeros(B, (context_frames - ctx_len) * channels_per_frame, H, W, device=device)
+            x_ctx = torch.cat([pad, x_ctx], dim=1)
+        if df_inf_sigma > 0.0:
+            noise_ctx = torch.randn_like(x_ctx)
+            x_ctx_noisy = x_ctx + df_inf_sigma * noise_ctx
+        else:
+            x_ctx_noisy = x_ctx
+        sigma_ctx = torch.full((B, context_frames), df_inf_sigma, device=device)
+
+        def get_v(x_t, t):
+            x_in = torch.cat([x_ctx_noisy, x_t], dim=1)
             sigma = torch.cat([sigma_ctx, torch.full((B, 1), t, device=device)], dim=1)
             t_tensor_1d = torch.full((B,), t, device=device)
-
             if use_cfg:
                 v_cond = model(x_in, t_tensor_1d, sigma=sigma, class_idx=class_idx, aug=aug)
                 uncond_idx_tensor = torch.full((B,), uncond_class_idx, device=device, dtype=torch.long)
                 v_uncond = model(x_in, t_tensor_1d, sigma=sigma, class_idx=uncond_idx_tensor, aug=aug)
-                v = v_uncond + cfg_scale * (v_cond - v_uncond)
+                return v_uncond + cfg_scale * (v_cond - v_uncond)
             else:
-                v = model(x_in, t_tensor_1d, sigma=sigma, class_idx=class_idx, aug=aug)
-            x_t = x_t + v * dt
-            t += dt
+                return model(x_in, t_tensor_1d, sigma=sigma, class_idx=class_idx, aug=aug)
+
+        dt = -1.0 / steps
+        t = 1.0
+        x_t = torch.randn(B, channels_per_frame, H, W, device=device)
+
+        if solver == "Euler":
+            for i in range(steps):
+                v = get_v(x_t, t)
+                x_t = x_t + v * dt
+                if stoch > 0.0 and i < steps - 1:
+                    x_t = x_t + stoch * math.sqrt(abs(dt)) * torch.randn_like(x_t)
+                t += dt
+        elif solver == "Midpoint":
+            for i in range(steps):
+                v1 = get_v(x_t, t)
+                x_mid = x_t + 0.5 * dt * v1
+                v2 = get_v(x_mid, t + 0.5 * dt)
+                x_t = x_t + dt * v2
+                if stoch > 0.0 and i < steps - 1:
+                    x_t = x_t + stoch * math.sqrt(abs(dt)) * torch.randn_like(x_t)
+                t += dt
+        elif solver == "Heun":
+            for i in range(steps):
+                v1 = get_v(x_t, t)
+                x_pred = x_t + dt * v1
+                v2 = get_v(x_pred, t + dt)
+                x_t = x_t + 0.5 * dt * (v1 + v2)
+                if stoch > 0.0 and i < steps - 1:
+                    x_t = x_t + stoch * math.sqrt(abs(dt)) * torch.randn_like(x_t)
+                t += dt
+        elif solver == "RK4":
+            for i in range(steps):
+                k1 = get_v(x_t, t)
+                k2 = get_v(x_t + 0.5 * dt * k1, t + 0.5 * dt)
+                k3 = get_v(x_t + 0.5 * dt * k2, t + 0.5 * dt)
+                k4 = get_v(x_t + dt * k3, t + dt)
+                x_t = x_t + (dt / 6.0) * (k1 + 2 * k2 + 2 * k3 + k4)
+                if stoch > 0.0 and i < steps - 1:
+                    x_t = x_t + stoch * math.sqrt(abs(dt)) * torch.randn_like(x_t)
+                t += dt
+        else:
+            raise ValueError(f"Unknown solver: {solver}")
+
         buffer[:, k] = x_t.clamp(-1, 1)
         if callback:
             callback(k, buffer.clone())
+
     return buffer.clamp(-1, 1)

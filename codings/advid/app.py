@@ -663,7 +663,7 @@ class App:
         ttk.Label(prev_frame, text="Steps:").grid(row=0, column=0, sticky="w")
         ttk.Entry(prev_frame, textvariable=self.preview_steps_var, width=6).grid(row=0, column=1, padx=4)
         ttk.Label(prev_frame, text="Solver:").grid(row=0, column=2, sticky="w", padx=(10, 0))
-        ttk.Combobox(prev_frame, textvariable=self.preview_solver_var, values=["Euler", "Midpoint", "RK4"], state="readonly", width=8).grid(row=0, column=3, padx=4)
+        ttk.Combobox(prev_frame, textvariable=self.preview_solver_var, values=["Euler", "Midpoint", "Heun", "RK4"], state="readonly", width=8).grid(row=0, column=3, padx=4)
 
         self.plot = LossPlot(right, "Loss per step")
         self.preview_label = ttk.Label(right)
@@ -802,7 +802,7 @@ class App:
 
         ttk.Label(right, text="ODE/SDE Solver:").pack(anchor="w", pady=(8, 4))
         self.solver_var = tk.StringVar(value="Euler")
-        ttk.Combobox(right, textvariable=self.solver_var, values=["Euler", "Midpoint", "RK4"], state="readonly", width=10).pack(anchor="w")
+        ttk.Combobox(right, textvariable=self.solver_var, values=["Euler", "Midpoint", "Heun", "RK4"], state="readonly", width=10).pack(anchor="w")
 
         ttk.Separator(right, orient="horizontal").pack(fill="x", pady=8)
         ttk.Label(right, text="Frames to generate (AR mode):").pack(anchor="w")
