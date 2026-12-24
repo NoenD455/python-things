@@ -31,7 +31,6 @@ class LossPlot:
         self.c = tk.Canvas(parent, width=self.W, height=self.H, bg="white", highlightthickness=1, highlightbackground="gray")
         self.c.pack(anchor="w", pady=(0, 6))
         self.draw([])
-    
     def draw(self, pts):
         c, W, H, P = self.c, self.W, self.H, self.P
         c.delete("all")
@@ -88,30 +87,30 @@ def train_worker(cfg, model, ema_model, data, q, stop):
         model.requires_grad_(True)
         ema_model.requires_grad_(False)
         opt = torch.optim.AdamW(model.parameters(), lr=cfg["lr"])
-        
+
         q.put(("log", f"training Rectified Flow model for {cfg['steps']} steps"))
         if cfg["num_classes"] > 1:
             q.put(("log", f"using adaGN + CFG with {cfg['num_classes']} classes"))
-        
+
         buf = []
         ema_decay = cfg["ema_decay"]
         augmenter = BatchAugmenter(cfg) if cfg.get("use_aug", False) else None
-        
+
         def loss_fn(pred, target):
             l1 = F.l1_loss(pred, target) if cfg["w_l1"] > 0 else 0
             l2 = F.mse_loss(pred, target) if cfg["w_l2"] > 0 else 0
             return cfg["w_l1"] * l1 + cfg["w_l2"] * l2
-        
+
         for step in range(1, cfg["steps"] + 1):
             if stop.is_set():
                 q.put(("log", f"stopped at step {step - 1}"))
                 break
-            
+
             indices = rng.integers(0, len(data), cfg["batch"])
             batch_data = [data[i] for i in indices]
             x0_list = [d[0] for d in batch_data]
             class_list = [d[1] for d in batch_data]
-            
+
             target_h = cfg["height"]
             target_w = cfg["width"]
             resized_list = []
@@ -122,75 +121,75 @@ def train_worker(cfg, model, ema_model, data, q, stop):
                     resized_list.append(np.asarray(pil_img, dtype=np.uint8))
                 else:
                     resized_list.append(img)
-            
+
             x0 = to_tensor(np.stack(resized_list))
             if cfg["img_ch"] == 1:
                 x0 = x0.mean(dim=1, keepdim=True)
-            
+
             class_idx = torch.tensor(class_list, device=x0.device, dtype=torch.long)
-            
+
             if cfg["num_classes"] > 1 and cfg["cfg_dropout"] > 0:
                 non_none_mask = class_idx != 0
                 if non_none_mask.any():
                     dropout_mask = torch.rand(cfg["batch"], device=x0.device) < cfg["cfg_dropout"]
                     dropout_mask = dropout_mask & non_none_mask
                     class_idx = torch.where(dropout_mask, torch.full_like(class_idx, cfg["num_classes"]), class_idx)
-            
+
             aug = None
             if augmenter is not None:
                 x0, aug = augmenter(x0)
-                if not cfg.get("tell_aug", False):
-                    aug = None
-            
+                # Apply per-augmentation tell mask
+                if aug is not None:
+                    tell_mask = torch.tensor(cfg["tell_aug"], device=x0.device, dtype=torch.float32)
+                    aug = aug * tell_mask
+                    if not tell_mask.any():
+                        aug = None
+
             t = torch.rand(x0.size(0), device=x0.device)
             noise = torch.randn_like(x0)
             t_expand = t.view(-1, 1, 1, 1)
             x_t = (1 - t_expand) * x0 + t_expand * noise
             target_v = noise - x0
-            
+
             pred_v = model(x_t, t, class_idx=class_idx, aug=aug)
             loss = loss_fn(pred_v, target_v)
-            
+
             opt.zero_grad()
             loss.backward()
             opt.step()
-            
+
             if ema_decay > 0.0:
                 with torch.no_grad():
                     for p_ema, p in zip(ema_model.parameters(), model.parameters()):
                         p_ema.mul_(ema_decay).add_(p, alpha=1.0 - ema_decay)
-            
+
             buf.append((step, loss.item()))
             if len(buf) >= 10:
                 q.put(("loss", buf))
                 buf = []
-            
+
             if step % cfg["preview"] == 0 or step == cfg["steps"]:
                 with torch.no_grad():
                     n_imgs = 18
                     init = torch.randn(n_imgs, cfg["img_ch"], cfg["height"], cfg["width"])
-                    
                     class_indices = torch.zeros(n_imgs, dtype=torch.long)
                     class_indices[0:6] = 0  # Uncond
                     fixed_class = 1 if cfg["num_classes"] > 1 else 0
                     class_indices[6:12] = fixed_class  # Fixed class
                     if cfg["num_classes"] > 1:
                         class_indices[12:18] = torch.randint(1, cfg["num_classes"], (6,))  # Random
-                    
                     if not cfg.get("preview_class_cond", True):
                         class_indices = None
-                    
                     aug_input = None
                     if cfg.get("use_aug") and cfg.get("preview_aug_cond", False):
                         aug_input = torch.zeros(n_imgs, 7)
-                    
-                    imgs = solve_ode(ema_model, init, steps=cfg["preview_steps"], 
+                    imgs = solve_ode(ema_model, init, steps=cfg["preview_steps"],
                                      solver=cfg["preview_solver"],
                                      class_idx=class_indices, aug=aug_input)
                 q.put(("preview", to_uint8(imgs)))
                 class_name = cfg["classes"][fixed_class] if fixed_class < len(cfg["classes"]) else "none"
                 q.put(("log", f"step {step} loss {loss.item():.5f} | preview: uncond | {class_name} | random"))
-        
+
         if buf: q.put(("loss", buf))
         q.put(("log", "training finished"))
     except Exception as e:
@@ -201,15 +200,13 @@ def sample_worker(model, cfg, q):
         def cb(i, x0):
             if cfg["show_process"]:
                 q.put(("step", i, to_uint8(x0)))
-        
+
         init = torch.randn(cfg["n_images"], cfg["img_ch"], cfg["height"], cfg["width"])
         class_idx = torch.full((cfg["n_images"],), cfg["class_idx"], device=init.device, dtype=torch.long)
-        
         aug = None
         if cfg.get("use_aug_inference", False):
             aug_vals = cfg.get("aug_inference", [0.0] * 7)
             aug = torch.tensor([aug_vals] * cfg["n_images"], device=init.device, dtype=torch.float32)
-        
         final = solve_ode(model, init, steps=cfg["inf_steps"], solver=cfg["solver"],
                          stoch=cfg["stoch"], callback=cb,
                          class_idx=class_idx, cfg_scale=cfg["cfg_scale"],
@@ -225,20 +222,21 @@ class App:
         self.q = queue.Queue()
         self.stop = threading.Event()
         self.vars = {}
-        
+
         self.data = []
         self.classes = ["none", "default"]
         self.model = None
         self.ema_model = None
         self.thread = None
         self.loss_hist = []
-        
+
         self.coordconv_var = tk.BooleanVar(value=True)
         self.embed_t_var = tk.BooleanVar(value=True)
         self.show_process_var = tk.BooleanVar(value=False)
         self.crop_mode_var = tk.BooleanVar(value=True)
         self.interp_var = tk.StringVar(value="Lanczos")
-        
+        self.bottleneck_attn_var = tk.BooleanVar(value=False)
+
         settings_fields = [
             ("base_ch", "Base channels", "32"), ("width", "Image width", "32"),
             ("height", "Image height", "32"), ("img_ch", "Image channels (1 or 3)", "1"),
@@ -250,14 +248,14 @@ class App:
         ]
         for key, _, default in settings_fields:
             self.vars[key] = tk.StringVar(value=default)
-        
+
         infer_fields = [
             ("inf_steps", "Inference steps", "20"), ("stoch", "Stochasticity (SDE)", "0.0"),
             ("n_images", "Images to generate", "4"), ("cfg_scale", "CFG scale", "3.0"),
         ]
         for key, _, default in infer_fields:
             self.vars[key] = tk.StringVar(value=default)
-        
+
         self.aug_vars = {}
         aug_fields = [
             ("zoom_prob", "Zoom prob", "0.0"), ("zoom_max", "Max zoom %", "0.2"),
@@ -268,11 +266,15 @@ class App:
         ]
         for key, _, default in aug_fields:
             self.aug_vars[key] = tk.StringVar(value=default)
-        
+
+        # Per-augmentation "tell" checkboxes
+        self.tell_aug_vars = {}
+        for key in ["zoom", "rot", "offset", "color", "hflip", "vflip"]:
+            self.tell_aug_vars[key] = tk.BooleanVar(value=False)
+
         self.offset_wrap_var = tk.BooleanVar(value=False)
-        self.tell_aug_var = tk.BooleanVar(value=False)
         self.use_aug_var = tk.BooleanVar(value=False)
-        
+
         self.inf_aug_vars = {}
         for key, _, from_, to in [("zoom", "Zoom", 0.0, 2.0), ("rot", "Rotation", -180.0, 180.0),
                                   ("off_x", "Offset X", -1.0, 1.0), ("off_y", "Offset Y", -1.0, 1.0),
@@ -280,13 +282,13 @@ class App:
                                   ("vflip", "V-flip", 0.0, 1.0)]:
             self.inf_aug_vars[key] = tk.DoubleVar(value=0.0)
         self.use_aug_inf_var = tk.BooleanVar(value=False)
-        
+
         # Preview settings
         self.preview_steps_var = tk.StringVar(value="20")
         self.preview_solver_var = tk.StringVar(value="Euler")
         self.preview_class_cond_var = tk.BooleanVar(value=True)
         self.preview_aug_cond_var = tk.BooleanVar(value=False)
-        
+
         nb = ttk.Notebook(root)
         nb.pack(fill="both", expand=True)
         for name, build in [("Dataset", self.build_dataset), ("Settings", self.build_settings),
@@ -294,8 +296,9 @@ class App:
             f = ttk.Frame(nb, padding=8)
             nb.add(f, text=name)
             build(f)
+
         self.poll()
-    
+
     def poll(self):
         try:
             while True:
@@ -304,22 +307,22 @@ class App:
         except queue.Empty:
             pass
         self.root.after(60, self.poll)
-    
+
     def show(self, label, pil_img):
         photo = ImageTk.PhotoImage(pil_img)
         label.configure(image=photo)
         label.image = photo
-    
+
     def log(self, box, text):
         box.insert("end", text + "\n")
         box.see("end")
-    
+
     def form(self, parent, fields, row0=0):
         for r, (key, label, _) in enumerate(fields, start=row0):
             ttk.Label(parent, text=label).grid(row=r, column=0, sticky="w", pady=2)
             ttk.Entry(parent, textvariable=self.vars[key], width=12).grid(row=r, column=1, padx=6, sticky="w")
         return row0 + len(fields)
-    
+
     def read_settings(self):
         v = self.vars
         av = self.aug_vars
@@ -332,7 +335,8 @@ class App:
             ema_decay=float(v["ema_decay"].get()), cfg_dropout=float(v["cfg_dropout"].get()),
             seed=int(v["seed"].get()), use_coordconv=self.coordconv_var.get(),
             embed_t=self.embed_t_var.get(), num_classes=len(self.classes),
-            use_aug=self.use_aug_var.get(), tell_aug=self.tell_aug_var.get(),
+            use_aug=self.use_aug_var.get(),
+            use_bottleneck_attn=self.bottleneck_attn_var.get(),
             zoom_prob=float(av["zoom_prob"].get()), zoom_max=float(av["zoom_max"].get()),
             rot_prob=float(av["rot_prob"].get()), rot_max=float(av["rot_max"].get()),
             offset_prob=float(av["offset_prob"].get()), offset_max=float(av["offset_max"].get()),
@@ -343,12 +347,21 @@ class App:
             preview_solver=self.preview_solver_var.get(),
             preview_class_cond=self.preview_class_cond_var.get(),
             preview_aug_cond=self.preview_aug_cond_var.get(),
-            classes=self.classes
+            classes=self.classes,
+            tell_aug=[
+                self.tell_aug_vars["zoom"].get(),
+                self.tell_aug_vars["rot"].get(),
+                self.tell_aug_vars["offset"].get(),
+                self.tell_aug_vars["offset"].get(),  # offset uses both x and y
+                self.tell_aug_vars["color"].get(),
+                self.tell_aug_vars["hflip"].get(),
+                self.tell_aug_vars["vflip"].get(),
+            ]
         )
         if d["img_ch"] not in (1, 3): raise ValueError("img_ch must be 1 or 3")
         if not (0.0 <= d["ema_decay"] <= 1.0): raise ValueError("ema_decay must be between 0 and 1")
         return d
-    
+
     def read_inference(self):
         v = self.vars
         d = dict(
@@ -364,20 +377,20 @@ class App:
         if d["n_images"] < 1: raise ValueError("must generate at least 1 image")
         if d["img_ch"] not in (1, 3): raise ValueError("img_ch must be 1 or 3")
         return d
-    
+
     def update_inf_class_dropdown(self):
         if hasattr(self, 'inf_class_dropdown'):
             self.inf_class_dropdown['values'] = self.classes
             if self.class_var_inf.get() not in self.classes:
                 self.class_var_inf.set(self.classes[0] if self.classes else "")
-    
+
     def update_dataset_class_dropdown(self):
         if hasattr(self, 'class_dropdown'):
             dataset_classes = [c for c in self.classes if c != "none"]
             self.class_dropdown['values'] = dataset_classes
             if self.class_var.get() not in dataset_classes:
                 self.class_var.set(dataset_classes[0] if dataset_classes else "")
-    
+
     def build_dataset(self, f):
         ttk.Label(f, text="Manage classes and load images for each class.").pack(anchor="w")
         class_frame = ttk.Frame(f)
@@ -390,34 +403,34 @@ class App:
         ttk.Button(class_frame, text="+", width=3, command=self.add_class).pack(side="left", padx=2)
         ttk.Button(class_frame, text="-", width=3, command=self.remove_class).pack(side="left", padx=2)
         ttk.Button(class_frame, text="Rename", command=self.rename_class).pack(side="left", padx=2)
-        
+
         mode_frame = ttk.Frame(f)
         mode_frame.pack(anchor="w", pady=4)
         ttk.Radiobutton(mode_frame, text="1:1 center-crop + resize", variable=self.crop_mode_var, value=True).pack(anchor="w")
         ttk.Radiobutton(mode_frame, text="Stretch to fit", variable=self.crop_mode_var, value=False).pack(anchor="w")
-        
+
         interp_frame = ttk.Frame(f)
         interp_frame.pack(anchor="w", pady=4)
         ttk.Label(interp_frame, text="Resize interpolation:").pack(side="left")
         ttk.Combobox(interp_frame, textvariable=self.interp_var, values=["Nearest", "Bilinear", "Lanczos"], state="readonly", width=10).pack(side="left", padx=6)
-        
+
         bar = ttk.Frame(f)
         bar.pack(anchor="w", pady=6)
         ttk.Button(bar, text="Choose folder...", command=self.choose_folder).pack(side="left")
         ttk.Button(bar, text="Choose images...", command=self.choose_images).pack(side="left", padx=6)
-        
+
         self.data_status = ttk.Label(f, text="No dataset loaded")
         self.data_status.pack(anchor="w")
         self.data_label = ttk.Label(f)
         self.data_label.pack(pady=6)
-    
+
     def add_class(self):
         name = simpledialog.askstring("Add Class", "Enter class name:", parent=self.root)
         if name and name not in self.classes and name != "none":
             self.classes.append(name)
             self.update_dataset_class_dropdown()
             self.update_inf_class_dropdown()
-    
+
     def remove_class(self):
         current = self.class_var.get()
         if current == "none" or current not in self.classes:
@@ -433,7 +446,7 @@ class App:
             self.data = [(img, c if c < class_idx else c - 1) for img, c in self.data]
             self.update_dataset_class_dropdown()
             self.update_inf_class_dropdown()
-    
+
     def rename_class(self):
         current = self.class_var.get()
         if current == "none":
@@ -445,17 +458,17 @@ class App:
             self.classes[idx] = new_name
             self.update_dataset_class_dropdown()
             self.update_inf_class_dropdown()
-    
+
     def choose_folder(self):
         folder = filedialog.askdirectory()
         if not folder: return
         self.load_paths(folder_paths(folder))
-    
+
     def choose_images(self):
         files = filedialog.askopenfilenames(title="Select images", filetypes=[("Images", " ".join("*" + e for e in sorted(IMAGE_EXTS))), ("All files", "*.*")])
         if not files: return
         self.load_paths(list(files))
-    
+
     def load_paths(self, paths):
         if not paths: return self.data_status.config(text="No image files found")
         current_class = self.class_var.get()
@@ -468,7 +481,7 @@ class App:
         crop = self.crop_mode_var.get()
         interp = self.interp_var.get()
         threading.Thread(target=load_images, args=(paths, self.q, width, height, class_idx, crop, interp), daemon=True).start()
-    
+
     def on_data(self, new_data):
         if new_data is None: return self.data_status.config(text="No images loaded")
         new_class_idx = new_data[0][1]
@@ -494,15 +507,15 @@ class App:
             class_counts[name] = class_counts.get(name, 0) + 1
         count_str = ", ".join([f"{k}: {v}" for k, v in class_counts.items()])
         self.data_status.config(text=f"Total: {len(self.data)} images ({count_str})")
-    
+
     def on_data_status(self, text): self.data_status.config(text=text)
-    
+
     def build_settings(self, f):
         left = ttk.Frame(f)
         left.pack(side="left", anchor="n")
         right = ttk.Frame(f)
         right.pack(side="left", anchor="n", padx=16)
-        
+
         settings_fields = [
             ("base_ch", "Base channels", "32"), ("width", "Image width", "32"),
             ("height", "Image height", "32"), ("img_ch", "Image channels (1 or 3)", "1"),
@@ -515,15 +528,15 @@ class App:
         n = self.form(left, settings_fields)
         self.model_params = ttk.Label(left, text="")
         self.model_params.grid(row=n, column=0, columnspan=2, sticky="w", pady=6)
-        
+
         ttk.Checkbutton(right, text="Use CoordConv (+2 channels)", variable=self.coordconv_var).pack(anchor="w", pady=4)
         ttk.Checkbutton(right, text="Embed Timesteps (Required for RF)", variable=self.embed_t_var).pack(anchor="w", pady=4)
-        
+        ttk.Checkbutton(right, text="Self-attention at bottleneck", variable=self.bottleneck_attn_var).pack(anchor="w", pady=4)
+
         ttk.Separator(right, orient="horizontal").pack(fill="x", pady=8)
         ttk.Label(right, text="Augmentations:").pack(anchor="w")
         ttk.Checkbutton(right, text="Enable augmentations", variable=self.use_aug_var).pack(anchor="w", pady=2)
-        ttk.Checkbutton(right, text="Tell model about augmentation (EDM-style)", variable=self.tell_aug_var).pack(anchor="w", pady=2)
-        
+
         aug_frame = ttk.Frame(right)
         aug_frame.pack(anchor="w", pady=4)
         aug_fields = [
@@ -536,15 +549,25 @@ class App:
         for r, (key, label, default) in enumerate(aug_fields):
             ttk.Label(aug_frame, text=label).grid(row=r, column=0, sticky="w", pady=2)
             ttk.Entry(aug_frame, textvariable=self.aug_vars[key], width=8).grid(row=r, column=1, padx=4, sticky="w")
+
         ttk.Checkbutton(right, text="Offset: wraparound (vs. zero-pad)", variable=self.offset_wrap_var).pack(anchor="w", pady=4)
-        
+
+        # Per-augmentation "tell" checkboxes
+        ttk.Separator(right, orient="horizontal").pack(fill="x", pady=8)
+        ttk.Label(right, text="Tell model about augmentation:").pack(anchor="w")
+        tell_frame = ttk.Frame(right)
+        tell_frame.pack(anchor="w", pady=2)
+        for r, (key, label) in enumerate([("zoom", "Zoom"), ("rot", "Rotation"), ("offset", "Offset"),
+                                          ("color", "Color"), ("hflip", "H-flip"), ("vflip", "V-flip")]):
+            ttk.Checkbutton(tell_frame, text=label, variable=self.tell_aug_vars[key]).grid(row=r, column=0, sticky="w", padx=4)
+
         for k in ("base_ch", "width", "height", "img_ch"):
             self.vars[k].trace_add("write", self.update_model_params)
         self.coordconv_var.trace_add("write", self.update_model_params)
         self.embed_t_var.trace_add("write", self.update_model_params)
-        self.tell_aug_var.trace_add("write", self.update_model_params)
+        self.bottleneck_attn_var.trace_add("write", self.update_model_params)
         self.update_model_params()
-    
+
     def update_model_params(self, *_):
         try:
             ch = int(self.vars["base_ch"].get())
@@ -552,13 +575,14 @@ class App:
             height = int(self.vars["height"].get())
             img_ch = int(self.vars["img_ch"].get())
             if ch < 1 or width < 1 or height < 1 or img_ch not in (1, 3): raise ValueError
-            m = SmallUNet(img_ch, ch, self.coordconv_var.get(), self.embed_t_var.get(), num_classes=len(self.classes), use_aug_cond=self.tell_aug_var.get())
+            m = SmallUNet(img_ch, ch, self.coordconv_var.get(), self.embed_t_var.get(),
+                         num_classes=len(self.classes), use_bottleneck_attn=self.bottleneck_attn_var.get())
             n = n_params(m)
             warn = "   (over 10M)" if n > 10_000_000 else ""
             self.model_params.config(text=f"Model params: {n:,}{warn}")
         except ValueError:
             self.model_params.config(text="Enter valid numbers for channels/resolution")
-    
+
     def build_training(self, f):
         top = ttk.Frame(f)
         top.pack(anchor="w", fill="x")
@@ -566,35 +590,35 @@ class App:
         left.pack(side="left", anchor="n")
         right = ttk.Frame(top)
         right.pack(side="left", anchor="n", padx=16)
-        
+
         bar = ttk.Frame(left)
         bar.pack(anchor="w")
         ttk.Button(bar, text="Initialize model", command=self.init_model).pack(side="left")
         ttk.Button(bar, text="Start training", command=self.start_train).pack(side="left", padx=6)
         ttk.Button(bar, text="Stop", command=self.stop.set).pack(side="left")
-        
+
         io_bar = ttk.Frame(left)
         io_bar.pack(anchor="w", pady=6)
         ttk.Button(io_bar, text="Save model", command=self.save_model).pack(side="left")
         ttk.Button(io_bar, text="Load model", command=self.load_model).pack(side="left", padx=6)
-        
+
         # Preview settings
         prev_frame = ttk.LabelFrame(left, text="Preview Settings", padding=6)
         prev_frame.pack(anchor="w", pady=6, fill="x")
         ttk.Label(prev_frame, text="Steps:").grid(row=0, column=0, sticky="w")
         ttk.Entry(prev_frame, textvariable=self.preview_steps_var, width=6).grid(row=0, column=1, padx=4)
         ttk.Label(prev_frame, text="Solver:").grid(row=0, column=2, sticky="w", padx=(10,0))
-        ttk.Combobox(prev_frame, textvariable=self.preview_solver_var, values=["Euler", "Midpoint", "RK4"], state="readonly", width=8).grid(row=0, column=3, padx=4)
+        ttk.Combobox(prev_frame, textvariable=self.preview_solver_var, values=["Euler", "Heun", "Midpoint", "RK4"], state="readonly", width=8).grid(row=0, column=3, padx=4)
         ttk.Checkbutton(prev_frame, text="Pass class cond", variable=self.preview_class_cond_var).grid(row=1, column=0, columnspan=2, sticky="w")
         ttk.Checkbutton(prev_frame, text="Pass aug cond", variable=self.preview_aug_cond_var).grid(row=1, column=2, columnspan=2, sticky="w")
-        
+
         self.plot = LossPlot(right, "Loss per step (Velocity MSE/L1)")
         self.preview_label = ttk.Label(right)
         self.preview_label.pack(anchor="w")
-        
+
         self.log_box = tk.Text(f, height=8, width=90)
         self.log_box.pack(fill="x", pady=6)
-    
+
     def save_model(self):
         if self.model is None: return self.log(self.log_box, "initialize a model first")
         path = filedialog.asksaveasfilename(defaultextension=".pth", filetypes=[("PyTorch", "*.pth *.pt")])
@@ -610,7 +634,7 @@ class App:
             self.log(self.log_box, f"model saved to {path}")
         except Exception as e:
             self.log(self.log_box, f"save error: {e}")
-    
+
     def load_model(self):
         path = filedialog.askopenfilename(filetypes=[("PyTorch", "*.pth *.pt")])
         if not path: return
@@ -628,6 +652,7 @@ class App:
                 if 'preview_solver' in hp: self.preview_solver_var.set(hp['preview_solver'])
                 if 'preview_class_cond' in hp: self.preview_class_cond_var.set(hp['preview_class_cond'])
                 if 'preview_aug_cond' in hp: self.preview_aug_cond_var.set(hp['preview_aug_cond'])
+                if 'use_bottleneck_attn' in hp: self.bottleneck_attn_var.set(hp['use_bottleneck_attn'])
             self.init_model()
             if 'model_state_dict' in checkpoint:
                 self.model.load_state_dict(checkpoint['model_state_dict'])
@@ -636,20 +661,21 @@ class App:
             self.log(self.log_box, f"model loaded from {path}")
         except Exception as e:
             self.log(self.log_box, f"load error: {e}")
-    
+
     def init_model(self):
         try: cfg = self.read_settings()
         except ValueError as e: return self.log(self.log_box, f"settings error: {e}")
         if self.thread and self.thread.is_alive(): return self.log(self.log_box, "stop training before re-initializing")
         torch.manual_seed(cfg["seed"])
-        self.model = SmallUNet(cfg["img_ch"], cfg["base_ch"], cfg["use_coordconv"], cfg["embed_t"], num_classes=cfg["num_classes"], use_aug_cond=cfg["tell_aug"])
+        self.model = SmallUNet(cfg["img_ch"], cfg["base_ch"], cfg["use_coordconv"], cfg["embed_t"],
+                              num_classes=cfg["num_classes"], use_bottleneck_attn=cfg["use_bottleneck_attn"])
         self.ema_model = copy.deepcopy(self.model)
         self.ema_model.requires_grad_(False)
         self.ema_model.eval()
         self.loss_hist = []
         self.plot.draw([])
         self.log(self.log_box, f"model initialized ({n_params(self.model):,} params, {cfg['num_classes']} classes)")
-    
+
     def start_train(self):
         if not self.data: return self.log(self.log_box, "load a dataset first")
         if self.model is None: return self.log(self.log_box, "initialize the model first")
@@ -661,13 +687,13 @@ class App:
         self.plot.draw([])
         self.thread = threading.Thread(target=train_worker, args=(cfg, self.model, self.ema_model, self.data, self.q, self.stop), daemon=True)
         self.thread.start()
-    
+
     def on_log(self, text): self.log(self.log_box, text)
     def on_loss(self, batch):
         self.loss_hist.extend(batch)
         self.plot.draw(self.loss_hist)
     def on_preview(self, arr): self.show(self.preview_label, grid(arr, ncols=6, scale=2))
-    
+
     def build_inference(self, f):
         top = ttk.Frame(f)
         top.pack(anchor="w", fill="x")
@@ -675,38 +701,41 @@ class App:
         left.pack(side="left", anchor="n")
         right = ttk.Frame(top)
         right.pack(side="left", anchor="n", padx=16)
-        
+
         infer_fields = [("inf_steps", "Inference steps", "20"), ("stoch", "Stochasticity (SDE)", "0.0"),
                         ("n_images", "Images to generate", "4"), ("cfg_scale", "CFG scale", "3.0")]
         self.form(left, infer_fields)
-        
+
         ttk.Label(right, text="Generate class:").pack(anchor="w", pady=(0, 2))
         self.class_var_inf = tk.StringVar(value=self.classes[0] if self.classes else "none")
         self.inf_class_dropdown = ttk.Combobox(right, textvariable=self.class_var_inf, values=self.classes, state="readonly", width=15)
         self.inf_class_dropdown.pack(anchor="w")
-        
+
         ttk.Label(right, text="ODE/SDE Solver:").pack(anchor="w", pady=(8, 4))
         self.solver_var = tk.StringVar(value="Euler")
-        ttk.Combobox(right, textvariable=self.solver_var, values=["Euler", "Midpoint", "RK4"], state="readonly", width=10).pack(anchor="w")
+        ttk.Combobox(right, textvariable=self.solver_var, values=["Euler", "Heun", "Midpoint", "RK4"], state="readonly", width=10).pack(anchor="w")
+
         ttk.Checkbutton(right, text="Show generation process", variable=self.show_process_var).pack(anchor="w", pady=(10, 0))
-        
+
         ttk.Separator(right, orient="horizontal").pack(fill="x", pady=8)
         ttk.Checkbutton(right, text="Use augmentation input", variable=self.use_aug_inf_var).pack(anchor="w")
         ttk.Button(right, text="Extras...", command=self.open_extras).pack(anchor="w", pady=4)
-        
+
         bar = ttk.Frame(f)
         bar.pack(anchor="w", pady=10)
         ttk.Button(bar, text="Generate", command=self.run_sample).pack(side="left")
-        
+
         self.inf_status = ttk.Label(f, text="")
         self.inf_status.pack(anchor="w", pady=4)
+
         ttk.Label(f, text="Step-by-step process (if enabled):").pack(anchor="w")
         self.strip_label = ttk.Label(f)
         self.strip_label.pack(anchor="w")
+
         ttk.Label(f, text="Final generated images:").pack(anchor="w", pady=(8, 0))
         self.final_label = ttk.Label(f)
         self.final_label.pack(anchor="w")
-    
+
     def open_extras(self):
         win = tk.Toplevel(self.root)
         win.title("Inference Augmentation")
@@ -731,11 +760,11 @@ class App:
                 self.inf_aug_vars[key].set(0.0)
                 if key in self.inf_aug_display_vars: self.inf_aug_display_vars[key].set("0.00")
         ttk.Button(frame, text="Reset all to 0", command=reset_all).grid(row=len(fields), column=0, columnspan=3, pady=10)
-    
+
     def update_aug_display(self, key, value):
         if hasattr(self, 'inf_aug_display_vars') and key in self.inf_aug_display_vars:
             self.inf_aug_display_vars[key].set(f"{value:.2f}")
-    
+
     def run_sample(self):
         if self.ema_model is None: return self.inf_status.config(text="initialize and train the model first")
         try:
@@ -745,7 +774,7 @@ class App:
         except ValueError as e: return self.inf_status.config(text=f"settings error: {e}")
         self.inf_status.config(text=f"sampling with {cfg['solver']} solver ({cfg['inf_steps']} steps)...")
         threading.Thread(target=sample_worker, args=(self.ema_model, cfg, self.q), daemon=True).start()
-    
+
     def on_step(self, i, arr): self.show(self.strip_label, grid(arr, ncols=len(arr), scale=2))
     def on_final(self, arr):
         self.show(self.final_label, grid(arr, ncols=int(math.sqrt(len(arr))) + 1, scale=2))
