@@ -24,6 +24,28 @@ def grid(imgs_u8, ncols=4, scale=2):
     im = Image.fromarray(canvas)
     return im.resize((im.width * scale, im.height * scale), Image.NEAREST)
 
+class ScrollableFrame(ttk.Frame):
+    def __init__(self, parent, **kwargs):
+        super().__init__(parent, **kwargs)
+        self.canvas = tk.Canvas(self, borderwidth=0, highlightthickness=0, bg="#f0f0f0")
+        self.scrollbar = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
+        self.scrollable_frame = ttk.Frame(self.canvas)
+        self.scrollable_frame.bind("<Configure>", lambda e: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
+        self._window = self.canvas.create_window((0, 0), window=self.scrollable_frame, anchor="nw")
+        self.canvas.configure(yscrollcommand=self.scrollbar.set)
+        self.canvas.pack(side="left", fill="both", expand=True)
+        self.scrollbar.pack(side="right", fill="y")
+        self.canvas.bind("<Configure>", self._on_canvas_configure)
+        self.canvas.bind_all("<MouseWheel>", self._on_mousewheel)
+        self.canvas.bind_all("<Button-4>", lambda e: self.canvas.yview_scroll(-3, "units"))
+        self.canvas.bind_all("<Button-5>", lambda e: self.canvas.yview_scroll(3, "units"))
+
+    def _on_canvas_configure(self, event):
+        self.canvas.itemconfig(self._window, width=event.width)
+
+    def _on_mousewheel(self, event):
+        self.canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+
 class LossPlot:
     W, H, P = 560, 170, 30
     def __init__(self, parent, title):
@@ -138,7 +160,6 @@ def train_worker(cfg, model, ema_model, data, q, stop):
             aug = None
             if augmenter is not None:
                 x0, aug = augmenter(x0)
-                # Apply per-augmentation tell mask
                 if aug is not None:
                     tell_mask = torch.tensor(cfg["tell_aug"], device=x0.device, dtype=torch.float32)
                     aug = aug * tell_mask
@@ -173,11 +194,11 @@ def train_worker(cfg, model, ema_model, data, q, stop):
                     n_imgs = 18
                     init = torch.randn(n_imgs, cfg["img_ch"], cfg["height"], cfg["width"])
                     class_indices = torch.zeros(n_imgs, dtype=torch.long)
-                    class_indices[0:6] = 0  # Uncond
+                    class_indices[0:6] = 0
                     fixed_class = 1 if cfg["num_classes"] > 1 else 0
-                    class_indices[6:12] = fixed_class  # Fixed class
+                    class_indices[6:12] = fixed_class
                     if cfg["num_classes"] > 1:
-                        class_indices[12:18] = torch.randint(1, cfg["num_classes"], (6,))  # Random
+                        class_indices[12:18] = torch.randint(1, cfg["num_classes"], (6,))
                     if not cfg.get("preview_class_cond", True):
                         class_indices = None
                     aug_input = None
@@ -230,15 +251,14 @@ class App:
         self.thread = None
         self.loss_hist = []
 
-        self.coordconv_var = tk.BooleanVar(value=True)
         self.embed_t_var = tk.BooleanVar(value=True)
         self.show_process_var = tk.BooleanVar(value=False)
         self.crop_mode_var = tk.BooleanVar(value=True)
         self.interp_var = tk.StringVar(value="Lanczos")
-        self.bottleneck_attn_var = tk.BooleanVar(value=False)
 
         settings_fields = [
-            ("base_ch", "Base channels", "32"), ("width", "Image width", "32"),
+            ("channels", "Channels per level (comma-sep)", "32,64,128"),
+            ("width", "Image width", "32"),
             ("height", "Image height", "32"), ("img_ch", "Image channels (1 or 3)", "1"),
             ("w_l1", "Loss weight L1", "0.0"), ("w_l2", "Loss weight L2", "1.0"),
             ("lr", "Learning rate", "0.001"), ("batch", "Batch size", "64"),
@@ -267,7 +287,6 @@ class App:
         for key, _, default in aug_fields:
             self.aug_vars[key] = tk.StringVar(value=default)
 
-        # Per-augmentation "tell" checkboxes
         self.tell_aug_vars = {}
         for key in ["zoom", "rot", "offset", "color", "hflip", "vflip"]:
             self.tell_aug_vars[key] = tk.BooleanVar(value=False)
@@ -283,11 +302,14 @@ class App:
             self.inf_aug_vars[key] = tk.DoubleVar(value=0.0)
         self.use_aug_inf_var = tk.BooleanVar(value=False)
 
-        # Preview settings
         self.preview_steps_var = tk.StringVar(value="20")
         self.preview_solver_var = tk.StringVar(value="Euler")
         self.preview_class_cond_var = tk.BooleanVar(value=True)
         self.preview_aug_cond_var = tk.BooleanVar(value=False)
+
+        self.layer_attn_vars = []
+        self.layer_heads_vars = []
+        self.layer_coordconv_vars = []
 
         nb = ttk.Notebook(root)
         nb.pack(fill="both", expand=True)
@@ -298,6 +320,7 @@ class App:
             build(f)
 
         self.poll()
+        self.root.after(100, self.rebuild_layer_controls)
 
     def poll(self):
         try:
@@ -320,23 +343,112 @@ class App:
     def form(self, parent, fields, row0=0):
         for r, (key, label, _) in enumerate(fields, start=row0):
             ttk.Label(parent, text=label).grid(row=r, column=0, sticky="w", pady=2)
-            ttk.Entry(parent, textvariable=self.vars[key], width=12).grid(row=r, column=1, padx=6, sticky="w")
+            ttk.Entry(parent, textvariable=self.vars[key], width=14).grid(row=r, column=1, padx=6, sticky="w")
         return row0 + len(fields)
+
+    def parse_channels(self, channels_str):
+        try:
+            channels = [int(x.strip()) for x in channels_str.split(",") if x.strip()]
+            if len(channels) < 1:
+                raise ValueError("Need at least 1 level")
+            if any(ch < 1 for ch in channels):
+                raise ValueError("All channels must be >= 1")
+            return channels
+        except Exception:
+            raise ValueError("Invalid channels format. Use comma-separated integers like: 32,64,128")
+
+    def rebuild_layer_controls(self):
+        if not hasattr(self, 'layer_controls_frame'):
+            return
+        for widget in self.layer_controls_frame.winfo_children():
+            widget.destroy()
+        try:
+            channels = self.parse_channels(self.vars["channels"].get())
+        except ValueError:
+            ttk.Label(self.layer_controls_frame, text="(enter valid channels)", foreground="red").pack(anchor="w")
+            return
+
+        self.layer_attn_vars = []
+        self.layer_heads_vars = []
+        self.layer_coordconv_vars = []
+
+        header = ttk.Frame(self.layer_controls_frame)
+        header.pack(fill="x", pady=(4, 2))
+        ttk.Label(header, text="Layer", width=14).pack(side="left")
+        ttk.Label(header, text="Attn", width=6).pack(side="left", padx=4)
+        ttk.Label(header, text="Heads", width=6).pack(side="left", padx=4)
+        ttk.Label(header, text="CoordConv", width=10).pack(side="left", padx=4)
+        ttk.Separator(self.layer_controls_frame, orient="horizontal").pack(fill="x", pady=2)
+
+        for i, ch in enumerate(channels):
+            row = ttk.Frame(self.layer_controls_frame)
+            row.pack(fill="x", pady=1)
+            ttk.Label(row, text=f"Layer {i}  ({ch}ch)", width=14).pack(side="left")
+
+            default_attn = (i == len(channels) - 1) and len(channels) > 1
+            attn_var = tk.BooleanVar(value=default_attn)
+            heads_var = tk.StringVar(value="4")
+            cc_var = tk.BooleanVar(value=(i == 0))
+
+            self.layer_attn_vars.append(attn_var)
+            self.layer_heads_vars.append(heads_var)
+            self.layer_coordconv_vars.append(cc_var)
+
+            ttk.Checkbutton(row, variable=attn_var).pack(side="left", padx=4)
+            ttk.Entry(row, textvariable=heads_var, width=5).pack(side="left", padx=4)
+            ttk.Checkbutton(row, variable=cc_var).pack(side="left", padx=4)
+
+        n_layers = len(channels)
+        width = int(self.vars["width"].get() or 32)
+        height = int(self.vars["height"].get() or 32)
+        bneck_w = width // (2 ** (n_layers - 1))
+        bneck_h = height // (2 ** (n_layers - 1))
+        info_text = f"Bottleneck size: {bneck_w}x{bneck_h}  |  {n_layers} layer(s), {n_layers-1} downsample(s)"
+        if bneck_w < 1 or bneck_h < 1:
+            info_text += "   WARNING: resolution too small for this many layers!"
+        ttk.Label(self.layer_controls_frame, text=info_text, foreground="gray").pack(anchor="w", pady=(6, 2))
 
     def read_settings(self):
         v = self.vars
         av = self.aug_vars
+        channels_list = self.parse_channels(v["channels"].get())
+        n_layers = len(channels_list)
+
+        coordconv_per_layer = [False] * n_layers
+        attn_per_layer = [False] * n_layers
+        heads_per_layer = [4] * n_layers
+
+        if len(self.layer_coordconv_vars) == n_layers:
+            coordconv_per_layer = [var.get() for var in self.layer_coordconv_vars]
+            attn_per_layer = [var.get() for var in self.layer_attn_vars]
+            for i, var in enumerate(self.layer_heads_vars):
+                try:
+                    heads_per_layer[i] = max(1, int(var.get()))
+                except ValueError:
+                    heads_per_layer[i] = 4
+
+        for i, (ch, heads) in enumerate(zip(channels_list, heads_per_layer)):
+            if ch % heads != 0:
+                h = heads
+                while ch % h != 0 and h > 1:
+                    h -= 1
+                heads_per_layer[i] = h
+
         d = dict(
-            base_ch=int(v["base_ch"].get()), width=int(v["width"].get()),
-            height=int(v["height"].get()), img_ch=int(v["img_ch"].get()),
+            channels_list=channels_list,
+            coordconv_per_layer=coordconv_per_layer,
+            attn_per_layer=attn_per_layer,
+            heads_per_layer=heads_per_layer,
+            width=int(v["width"].get()),
+            height=int(v["height"].get()),
+            img_ch=int(v["img_ch"].get()),
             w_l1=float(v["w_l1"].get()), w_l2=float(v["w_l2"].get()),
             lr=float(v["lr"].get()), batch=int(v["batch"].get()),
             steps=int(v["steps"].get()), preview=int(v["preview"].get()),
             ema_decay=float(v["ema_decay"].get()), cfg_dropout=float(v["cfg_dropout"].get()),
-            seed=int(v["seed"].get()), use_coordconv=self.coordconv_var.get(),
+            seed=int(v["seed"].get()),
             embed_t=self.embed_t_var.get(), num_classes=len(self.classes),
             use_aug=self.use_aug_var.get(),
-            use_bottleneck_attn=self.bottleneck_attn_var.get(),
             zoom_prob=float(av["zoom_prob"].get()), zoom_max=float(av["zoom_max"].get()),
             rot_prob=float(av["rot_prob"].get()), rot_max=float(av["rot_max"].get()),
             offset_prob=float(av["offset_prob"].get()), offset_max=float(av["offset_max"].get()),
@@ -352,7 +464,7 @@ class App:
                 self.tell_aug_vars["zoom"].get(),
                 self.tell_aug_vars["rot"].get(),
                 self.tell_aug_vars["offset"].get(),
-                self.tell_aug_vars["offset"].get(),  # offset uses both x and y
+                self.tell_aug_vars["offset"].get(),
                 self.tell_aug_vars["color"].get(),
                 self.tell_aug_vars["hflip"].get(),
                 self.tell_aug_vars["vflip"].get(),
@@ -360,6 +472,9 @@ class App:
         )
         if d["img_ch"] not in (1, 3): raise ValueError("img_ch must be 1 or 3")
         if not (0.0 <= d["ema_decay"] <= 1.0): raise ValueError("ema_decay must be between 0 and 1")
+        n_down = n_layers - 1
+        if d["width"] % (2 ** n_down) != 0 or d["height"] % (2 ** n_down) != 0:
+            raise ValueError(f"Width/height must be divisible by {2 ** n_down} for {n_layers} layers")
         return d
 
     def read_inference(self):
@@ -511,13 +626,21 @@ class App:
     def on_data_status(self, text): self.data_status.config(text=text)
 
     def build_settings(self, f):
-        left = ttk.Frame(f)
-        left.pack(side="left", anchor="n")
-        right = ttk.Frame(f)
-        right.pack(side="left", anchor="n", padx=16)
+        scroll = ScrollableFrame(f)
+        scroll.pack(fill="both", expand=True)
+        inner = scroll.scrollable_frame
 
+        columns = ttk.Frame(inner)
+        columns.pack(fill="x", padx=4, pady=4)
+        left = ttk.Frame(columns)
+        left.pack(side="left", anchor="n", padx=(0, 12))
+        right = ttk.Frame(columns)
+        right.pack(side="left", anchor="n")
+
+        ttk.Label(left, text="Basic Settings", font=("", 10, "bold")).pack(anchor="w", pady=(0, 4))
         settings_fields = [
-            ("base_ch", "Base channels", "32"), ("width", "Image width", "32"),
+            ("channels", "Channels per level", "32,64,128"),
+            ("width", "Image width", "32"),
             ("height", "Image height", "32"), ("img_ch", "Image channels (1 or 3)", "1"),
             ("w_l1", "Loss weight L1", "0.0"), ("w_l2", "Loss weight L2", "1.0"),
             ("lr", "Learning rate", "0.001"), ("batch", "Batch size", "64"),
@@ -525,16 +648,24 @@ class App:
             ("ema_decay", "EMA decay (0 to disable)", "0.99"), ("cfg_dropout", "CFG dropout", "0.1"),
             ("seed", "Seed", "0"),
         ]
-        n = self.form(left, settings_fields)
+        
+        form_frame = ttk.Frame(left)
+        form_frame.pack(anchor="w", fill="x")
+        n = self.form(form_frame, settings_fields)
+        
         self.model_params = ttk.Label(left, text="")
-        self.model_params.grid(row=n, column=0, columnspan=2, sticky="w", pady=6)
+        self.model_params.pack(anchor="w", pady=6)
 
-        ttk.Checkbutton(right, text="Use CoordConv (+2 channels)", variable=self.coordconv_var).pack(anchor="w", pady=4)
-        ttk.Checkbutton(right, text="Embed Timesteps (Required for RF)", variable=self.embed_t_var).pack(anchor="w", pady=4)
-        ttk.Checkbutton(right, text="Self-attention at bottleneck", variable=self.bottleneck_attn_var).pack(anchor="w", pady=4)
+        ttk.Checkbutton(left, text="Embed Timesteps (Required for RF)", variable=self.embed_t_var).pack(anchor="w", pady=4)
 
-        ttk.Separator(right, orient="horizontal").pack(fill="x", pady=8)
-        ttk.Label(right, text="Augmentations:").pack(anchor="w")
+        ttk.Separator(left, orient="horizontal").pack(fill="x", pady=8)
+        ttk.Label(left, text="Per-Layer Configuration", font=("", 10, "bold")).pack(anchor="w")
+        ttk.Label(left, text="(Changes when 'Channels per level' is edited)", foreground="gray").pack(anchor="w")
+
+        self.layer_controls_frame = ttk.Frame(left)
+        self.layer_controls_frame.pack(anchor="w", pady=4, fill="x")
+
+        ttk.Label(right, text="Augmentations", font=("", 10, "bold")).pack(anchor="w", pady=(0, 4))
         ttk.Checkbutton(right, text="Enable augmentations", variable=self.use_aug_var).pack(anchor="w", pady=2)
 
         aug_frame = ttk.Frame(right)
@@ -552,7 +683,6 @@ class App:
 
         ttk.Checkbutton(right, text="Offset: wraparound (vs. zero-pad)", variable=self.offset_wrap_var).pack(anchor="w", pady=4)
 
-        # Per-augmentation "tell" checkboxes
         ttk.Separator(right, orient="horizontal").pack(fill="x", pady=8)
         ttk.Label(right, text="Tell model about augmentation:").pack(anchor="w")
         tell_frame = ttk.Frame(right)
@@ -561,26 +691,50 @@ class App:
                                           ("color", "Color"), ("hflip", "H-flip"), ("vflip", "V-flip")]):
             ttk.Checkbutton(tell_frame, text=label, variable=self.tell_aug_vars[key]).grid(row=r, column=0, sticky="w", padx=4)
 
-        for k in ("base_ch", "width", "height", "img_ch"):
+        def on_channels_change(*_):
+            self.rebuild_layer_controls()
+            self.update_model_params()
+        self.vars["channels"].trace_add("write", on_channels_change)
+        for k in ("width", "height", "img_ch"):
             self.vars[k].trace_add("write", self.update_model_params)
-        self.coordconv_var.trace_add("write", self.update_model_params)
         self.embed_t_var.trace_add("write", self.update_model_params)
-        self.bottleneck_attn_var.trace_add("write", self.update_model_params)
+
         self.update_model_params()
 
     def update_model_params(self, *_):
         try:
-            ch = int(self.vars["base_ch"].get())
+            channels_list = self.parse_channels(self.vars["channels"].get())
+            n_layers = len(channels_list)
             width = int(self.vars["width"].get())
             height = int(self.vars["height"].get())
             img_ch = int(self.vars["img_ch"].get())
-            if ch < 1 or width < 1 or height < 1 or img_ch not in (1, 3): raise ValueError
-            m = SmallUNet(img_ch, ch, self.coordconv_var.get(), self.embed_t_var.get(),
-                         num_classes=len(self.classes), use_bottleneck_attn=self.bottleneck_attn_var.get())
+            if width < 1 or height < 1 or img_ch not in (1, 3): raise ValueError
+
+            coordconv_per_layer = [False] * n_layers
+            attn_per_layer = [False] * n_layers
+            heads_per_layer = [4] * n_layers
+            if len(self.layer_coordconv_vars) == n_layers:
+                coordconv_per_layer = [var.get() for var in self.layer_coordconv_vars]
+                attn_per_layer = [var.get() for var in self.layer_attn_vars]
+                for i, var in enumerate(self.layer_heads_vars):
+                    try:
+                        heads_per_layer[i] = max(1, int(var.get()))
+                    except ValueError:
+                        heads_per_layer[i] = 4
+            for i, (ch, heads) in enumerate(zip(channels_list, heads_per_layer)):
+                if ch % heads != 0:
+                    h = heads
+                    while ch % h != 0 and h > 1:
+                        h -= 1
+                    heads_per_layer[i] = h
+
+            m = SmallUNet(img_ch, channels_list, coordconv_per_layer, attn_per_layer,
+                         heads_per_layer, self.embed_t_var.get(),
+                         num_classes=len(self.classes))
             n = n_params(m)
             warn = "   (over 10M)" if n > 10_000_000 else ""
             self.model_params.config(text=f"Model params: {n:,}{warn}")
-        except ValueError:
+        except Exception:
             self.model_params.config(text="Enter valid numbers for channels/resolution")
 
     def build_training(self, f):
@@ -602,7 +756,6 @@ class App:
         ttk.Button(io_bar, text="Save model", command=self.save_model).pack(side="left")
         ttk.Button(io_bar, text="Load model", command=self.load_model).pack(side="left", padx=6)
 
-        # Preview settings
         prev_frame = ttk.LabelFrame(left, text="Preview Settings", padding=6)
         prev_frame.pack(anchor="w", pady=6, fill="x")
         ttk.Label(prev_frame, text="Steps:").grid(row=0, column=0, sticky="w")
@@ -647,12 +800,15 @@ class App:
             if 'hyperparams' in checkpoint:
                 hp = checkpoint['hyperparams']
                 for k, v in hp.items():
-                    if k in self.vars: self.vars[k].set(str(v))
+                    if k in self.vars and k not in ("channels",):
+                        self.vars[k].set(str(v))
+                if 'channels_list' in hp:
+                    self.vars["channels"].set(",".join(map(str, hp['channels_list'])))
                 if 'preview_steps' in hp: self.preview_steps_var.set(str(hp['preview_steps']))
                 if 'preview_solver' in hp: self.preview_solver_var.set(hp['preview_solver'])
                 if 'preview_class_cond' in hp: self.preview_class_cond_var.set(hp['preview_class_cond'])
                 if 'preview_aug_cond' in hp: self.preview_aug_cond_var.set(hp['preview_aug_cond'])
-                if 'use_bottleneck_attn' in hp: self.bottleneck_attn_var.set(hp['use_bottleneck_attn'])
+                self.root.after(50, lambda: self._restore_layer_settings(hp))
             self.init_model()
             if 'model_state_dict' in checkpoint:
                 self.model.load_state_dict(checkpoint['model_state_dict'])
@@ -662,19 +818,31 @@ class App:
         except Exception as e:
             self.log(self.log_box, f"load error: {e}")
 
+    def _restore_layer_settings(self, hp):
+        n_layers = len(hp.get('channels_list', []))
+        if (len(self.layer_attn_vars) == n_layers and
+            'attn_per_layer' in hp and 'heads_per_layer' in hp and 'coordconv_per_layer' in hp):
+            for i in range(n_layers):
+                self.layer_attn_vars[i].set(hp['attn_per_layer'][i])
+                self.layer_heads_vars[i].set(str(hp['heads_per_layer'][i]))
+                self.layer_coordconv_vars[i].set(hp['coordconv_per_layer'][i])
+            self.update_model_params()
+
     def init_model(self):
         try: cfg = self.read_settings()
         except ValueError as e: return self.log(self.log_box, f"settings error: {e}")
         if self.thread and self.thread.is_alive(): return self.log(self.log_box, "stop training before re-initializing")
         torch.manual_seed(cfg["seed"])
-        self.model = SmallUNet(cfg["img_ch"], cfg["base_ch"], cfg["use_coordconv"], cfg["embed_t"],
-                              num_classes=cfg["num_classes"], use_bottleneck_attn=cfg["use_bottleneck_attn"])
+        self.model = SmallUNet(cfg["img_ch"], cfg["channels_list"],
+                              cfg["coordconv_per_layer"], cfg["attn_per_layer"],
+                              cfg["heads_per_layer"], cfg["embed_t"],
+                              num_classes=cfg["num_classes"])
         self.ema_model = copy.deepcopy(self.model)
         self.ema_model.requires_grad_(False)
         self.ema_model.eval()
         self.loss_hist = []
         self.plot.draw([])
-        self.log(self.log_box, f"model initialized ({n_params(self.model):,} params, {cfg['num_classes']} classes)")
+        self.log(self.log_box, f"model initialized ({n_params(self.model):,} params, {cfg['num_classes']} classes, {len(cfg['channels_list'])} layers)")
 
     def start_train(self):
         if not self.data: return self.log(self.log_box, "load a dataset first")
