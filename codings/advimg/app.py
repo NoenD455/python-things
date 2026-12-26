@@ -20,7 +20,6 @@ def grid(imgs_u8, ncols=4, scale=2):
     canvas = np.zeros((nrows * h, ncols * w, 3), np.uint8)
     for i in range(n):
         r, c = divmod(i, ncols)
-        # Fixed typo here: was (d + 1) * w
         canvas[r * h:(r + 1) * h, c * w:(c + 1) * w] = imgs_u8[i]
     im = Image.fromarray(canvas)
     return im.resize((im.width * scale, im.height * scale), Image.NEAREST)
@@ -761,7 +760,7 @@ class App:
             m = SmallUNet(img_ch, channels_list, coordconv_per_layer, attn_per_layer,
                          heads_per_layer, self.embed_t_var.get(),
                          num_classes=len(self.classes), pad_per_layer=pad_per_layer,
-                         up_method=self.up_method_var.get())
+                         up_method=self.up_method_var.get(), use_aug_cond=self.use_aug_var.get())
             n = n_params(m)
             warn = " (over 10M)" if n > 10_000_000 else ""
             self.model_params.config(text=f"Model params: {n:,}{warn}")
@@ -828,24 +827,56 @@ class App:
                 self.classes = checkpoint['classes']
                 self.update_inf_class_dropdown()
                 self.update_dataset_class_dropdown()
+                
             if 'hyperparams' in checkpoint:
                 hp = checkpoint['hyperparams']
+                
+                # 1. Restore basic vars
                 for k, v in hp.items():
                     if k in self.vars and k not in ("channels",):
                         self.vars[k].set(str(v))
+                        
+                # 2. Restore channels and force immediate rebuild of layer controls
                 if 'channels_list' in hp:
                     self.vars["channels"].set(",".join(map(str, hp['channels_list'])))
+                    self.rebuild_layer_controls()
+                    
+                # 3. Restore per-layer settings
+                self._restore_layer_settings(hp)
+                
+                # 4. Restore other architecture-affecting settings
+                if 'embed_t' in hp: self.embed_t_var.set(hp['embed_t'])
+                if 'use_aug' in hp: self.use_aug_var.set(hp['use_aug'])
+                if 'up_method' in hp: self.up_method_var.set(hp['up_method'])
+                
+                # 5. Restore preview & augmentation UI states
                 if 'preview_steps' in hp: self.preview_steps_var.set(str(hp['preview_steps']))
                 if 'preview_solver' in hp: self.preview_solver_var.set(hp['preview_solver'])
                 if 'preview_class_cond' in hp: self.preview_class_cond_var.set(hp['preview_class_cond'])
                 if 'preview_aug_cond' in hp: self.preview_aug_cond_var.set(hp['preview_aug_cond'])
-                if 'up_method' in hp: self.up_method_var.set(hp['up_method'])
-                self.root.after(50, lambda: self._restore_layer_settings(hp))
+                
+                if 'zoom_pad' in hp: self.aug_pad_vars["zoom"].set(hp['zoom_pad'])
+                if 'rot_pad' in hp: self.aug_pad_vars["rot"].set(hp['rot_pad'])
+                if 'offset_pad' in hp: self.aug_pad_vars["offset"].set(hp['offset_pad'])
+                if 'offset_wrap' in hp: self.offset_wrap_var.set(hp['offset_wrap'])
+                
+                for k in ["zoom", "rot", "offset", "color", "hflip", "vflip"]:
+                    if f"{k}_prob" in hp: self.aug_vars[f"{k}_prob"].set(str(hp[f"{k}_prob"]))
+                    if f"{k}_max" in hp: self.aug_vars[f"{k}_max"].set(str(hp[f"{k}_max"]))
+                    
+                if 'tell_aug' in hp and len(hp['tell_aug']) == 6:
+                    for i, k in enumerate(["zoom", "rot", "offset", "color", "hflip", "vflip"]):
+                        self.tell_aug_vars[k].set(hp['tell_aug'][i])
+                        
+            # 6. NOW init the model with fully restored settings
             self.init_model()
+            
+            # 7. Load weights
             if 'model_state_dict' in checkpoint:
                 self.model.load_state_dict(checkpoint['model_state_dict'])
             if 'ema_state_dict' in checkpoint and checkpoint['ema_state_dict']:
                 self.ema_model.load_state_dict(checkpoint['ema_state_dict'])
+                
             self.log(self.log_box, f"model loaded from {path}")
         except Exception as e:
             self.log(self.log_box, f"load error: {e}")
@@ -873,7 +904,8 @@ class App:
                               cfg["heads_per_layer"], cfg["embed_t"],
                               num_classes=cfg["num_classes"],
                               pad_per_layer=cfg["pad_per_layer"],
-                              up_method=cfg["up_method"])
+                              up_method=cfg["up_method"],
+                              use_aug_cond=cfg["use_aug"])
         self.ema_model = copy.deepcopy(self.model)
         self.ema_model.requires_grad_(False)
         self.ema_model.eval()
