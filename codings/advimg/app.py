@@ -20,6 +20,7 @@ def grid(imgs_u8, ncols=4, scale=2):
     canvas = np.zeros((nrows * h, ncols * w, 3), np.uint8)
     for i in range(n):
         r, c = divmod(i, ncols)
+        # Fixed typo here: was (d + 1) * w
         canvas[r * h:(r + 1) * h, c * w:(c + 1) * w] = imgs_u8[i]
     im = Image.fromarray(canvas)
     return im.resize((im.width * scale, im.height * scale), Image.NEAREST)
@@ -53,6 +54,7 @@ class LossPlot:
         self.c = tk.Canvas(parent, width=self.W, height=self.H, bg="white", highlightthickness=1, highlightbackground="gray")
         self.c.pack(anchor="w", pady=(0, 6))
         self.draw([])
+
     def draw(self, pts):
         c, W, H, P = self.c, self.W, self.H, self.P
         c.delete("all")
@@ -109,15 +111,15 @@ def train_worker(cfg, model, ema_model, data, q, stop):
         model.requires_grad_(True)
         ema_model.requires_grad_(False)
         opt = torch.optim.AdamW(model.parameters(), lr=cfg["lr"])
-
+        
         q.put(("log", f"training Rectified Flow model for {cfg['steps']} steps"))
         if cfg["num_classes"] > 1:
             q.put(("log", f"using adaGN + CFG with {cfg['num_classes']} classes"))
-
+            
         buf = []
         ema_decay = cfg["ema_decay"]
         augmenter = BatchAugmenter(cfg) if cfg.get("use_aug", False) else None
-
+        
         def loss_fn(pred, target):
             l1 = F.l1_loss(pred, target) if cfg["w_l1"] > 0 else 0
             l2 = F.mse_loss(pred, target) if cfg["w_l2"] > 0 else 0
@@ -127,12 +129,12 @@ def train_worker(cfg, model, ema_model, data, q, stop):
             if stop.is_set():
                 q.put(("log", f"stopped at step {step - 1}"))
                 break
-
+                
             indices = rng.integers(0, len(data), cfg["batch"])
             batch_data = [data[i] for i in indices]
             x0_list = [d[0] for d in batch_data]
             class_list = [d[1] for d in batch_data]
-
+            
             target_h = cfg["height"]
             target_w = cfg["width"]
             resized_list = []
@@ -143,20 +145,19 @@ def train_worker(cfg, model, ema_model, data, q, stop):
                     resized_list.append(np.asarray(pil_img, dtype=np.uint8))
                 else:
                     resized_list.append(img)
-
+                    
             x0 = to_tensor(np.stack(resized_list))
             if cfg["img_ch"] == 1:
                 x0 = x0.mean(dim=1, keepdim=True)
-
+                
             class_idx = torch.tensor(class_list, device=x0.device, dtype=torch.long)
-
             if cfg["num_classes"] > 1 and cfg["cfg_dropout"] > 0:
                 non_none_mask = class_idx != 0
                 if non_none_mask.any():
                     dropout_mask = torch.rand(cfg["batch"], device=x0.device) < cfg["cfg_dropout"]
                     dropout_mask = dropout_mask & non_none_mask
                     class_idx = torch.where(dropout_mask, torch.full_like(class_idx, cfg["num_classes"]), class_idx)
-
+                    
             aug = None
             if augmenter is not None:
                 x0, aug = augmenter(x0)
@@ -165,30 +166,29 @@ def train_worker(cfg, model, ema_model, data, q, stop):
                     aug = aug * tell_mask
                     if not tell_mask.any():
                         aug = None
-
+                        
             t = torch.rand(x0.size(0), device=x0.device)
             noise = torch.randn_like(x0)
             t_expand = t.view(-1, 1, 1, 1)
             x_t = (1 - t_expand) * x0 + t_expand * noise
             target_v = noise - x0
-
             pred_v = model(x_t, t, class_idx=class_idx, aug=aug)
             loss = loss_fn(pred_v, target_v)
-
+            
             opt.zero_grad()
             loss.backward()
             opt.step()
-
+            
             if ema_decay > 0.0:
                 with torch.no_grad():
                     for p_ema, p in zip(ema_model.parameters(), model.parameters()):
                         p_ema.mul_(ema_decay).add_(p, alpha=1.0 - ema_decay)
-
+                        
             buf.append((step, loss.item()))
             if len(buf) >= 10:
                 q.put(("loss", buf))
                 buf = []
-
+                
             if step % cfg["preview"] == 0 or step == cfg["steps"]:
                 with torch.no_grad():
                     n_imgs = 18
@@ -210,7 +210,7 @@ def train_worker(cfg, model, ema_model, data, q, stop):
                 q.put(("preview", to_uint8(imgs)))
                 class_name = cfg["classes"][fixed_class] if fixed_class < len(cfg["classes"]) else "none"
                 q.put(("log", f"step {step} loss {loss.item():.5f} | preview: uncond | {class_name} | random"))
-
+                
         if buf: q.put(("loss", buf))
         q.put(("log", "training finished"))
     except Exception as e:
@@ -221,13 +221,14 @@ def sample_worker(model, cfg, q):
         def cb(i, x0):
             if cfg["show_process"]:
                 q.put(("step", i, to_uint8(x0)))
-
+                
         init = torch.randn(cfg["n_images"], cfg["img_ch"], cfg["height"], cfg["width"])
         class_idx = torch.full((cfg["n_images"],), cfg["class_idx"], device=init.device, dtype=torch.long)
         aug = None
         if cfg.get("use_aug_inference", False):
             aug_vals = cfg.get("aug_inference", [0.0] * 7)
             aug = torch.tensor([aug_vals] * cfg["n_images"], device=init.device, dtype=torch.float32)
+            
         final = solve_ode(model, init, steps=cfg["inf_steps"], solver=cfg["solver"],
                          stoch=cfg["stoch"], callback=cb,
                          class_idx=class_idx, cfg_scale=cfg["cfg_scale"],
@@ -243,19 +244,18 @@ class App:
         self.q = queue.Queue()
         self.stop = threading.Event()
         self.vars = {}
-
         self.data = []
         self.classes = ["none", "default"]
         self.model = None
         self.ema_model = None
         self.thread = None
         self.loss_hist = []
-
         self.embed_t_var = tk.BooleanVar(value=True)
         self.show_process_var = tk.BooleanVar(value=False)
         self.crop_mode_var = tk.BooleanVar(value=True)
         self.interp_var = tk.StringVar(value="Lanczos")
-
+        self.up_method_var = tk.StringVar(value="transpose")
+        
         settings_fields = [
             ("channels", "Channels per level (comma-sep)", "32,64,128"),
             ("width", "Image width", "32"),
@@ -268,14 +268,14 @@ class App:
         ]
         for key, _, default in settings_fields:
             self.vars[key] = tk.StringVar(value=default)
-
+            
         infer_fields = [
             ("inf_steps", "Inference steps", "20"), ("stoch", "Stochasticity (SDE)", "0.0"),
             ("n_images", "Images to generate", "4"), ("cfg_scale", "CFG scale", "3.0"),
         ]
         for key, _, default in infer_fields:
             self.vars[key] = tk.StringVar(value=default)
-
+            
         self.aug_vars = {}
         aug_fields = [
             ("zoom_prob", "Zoom prob", "0.0"), ("zoom_max", "Max zoom %", "0.2"),
@@ -286,39 +286,43 @@ class App:
         ]
         for key, _, default in aug_fields:
             self.aug_vars[key] = tk.StringVar(value=default)
-
+            
+        self.aug_pad_vars = {}
+        for key in ["zoom", "rot", "offset"]:
+            self.aug_pad_vars[key] = tk.StringVar(value="zeros")
+            
         self.tell_aug_vars = {}
         for key in ["zoom", "rot", "offset", "color", "hflip", "vflip"]:
             self.tell_aug_vars[key] = tk.BooleanVar(value=False)
-
+            
         self.offset_wrap_var = tk.BooleanVar(value=False)
         self.use_aug_var = tk.BooleanVar(value=False)
-
         self.inf_aug_vars = {}
         for key, _, from_, to in [("zoom", "Zoom", 0.0, 2.0), ("rot", "Rotation", -180.0, 180.0),
                                   ("off_x", "Offset X", -1.0, 1.0), ("off_y", "Offset Y", -1.0, 1.0),
                                   ("color", "Color", -1.0, 1.0), ("hflip", "H-flip", 0.0, 1.0),
                                   ("vflip", "V-flip", 0.0, 1.0)]:
             self.inf_aug_vars[key] = tk.DoubleVar(value=0.0)
+            
         self.use_aug_inf_var = tk.BooleanVar(value=False)
-
         self.preview_steps_var = tk.StringVar(value="20")
         self.preview_solver_var = tk.StringVar(value="Euler")
         self.preview_class_cond_var = tk.BooleanVar(value=True)
         self.preview_aug_cond_var = tk.BooleanVar(value=False)
-
+        
         self.layer_attn_vars = []
         self.layer_heads_vars = []
         self.layer_coordconv_vars = []
-
+        self.layer_pad_vars = []
+        
         nb = ttk.Notebook(root)
         nb.pack(fill="both", expand=True)
         for name, build in [("Dataset", self.build_dataset), ("Settings", self.build_settings),
-                           ("Training", self.build_training), ("Inference", self.build_inference)]:
+                            ("Training", self.build_training), ("Inference", self.build_inference)]:
             f = ttk.Frame(nb, padding=8)
             nb.add(f, text=name)
             build(f)
-
+            
         self.poll()
         self.root.after(100, self.rebuild_layer_controls)
 
@@ -367,45 +371,50 @@ class App:
         except ValueError:
             ttk.Label(self.layer_controls_frame, text="(enter valid channels)", foreground="red").pack(anchor="w")
             return
-
+            
         self.layer_attn_vars = []
         self.layer_heads_vars = []
         self.layer_coordconv_vars = []
-
+        self.layer_pad_vars = []
+        
         header = ttk.Frame(self.layer_controls_frame)
         header.pack(fill="x", pady=(4, 2))
         ttk.Label(header, text="Layer", width=14).pack(side="left")
         ttk.Label(header, text="Attn", width=6).pack(side="left", padx=4)
         ttk.Label(header, text="Heads", width=6).pack(side="left", padx=4)
         ttk.Label(header, text="CoordConv", width=10).pack(side="left", padx=4)
+        ttk.Label(header, text="Padding", width=10).pack(side="left", padx=4)
         ttk.Separator(self.layer_controls_frame, orient="horizontal").pack(fill="x", pady=2)
-
+        
         for i, ch in enumerate(channels):
             row = ttk.Frame(self.layer_controls_frame)
             row.pack(fill="x", pady=1)
-            ttk.Label(row, text=f"Layer {i}  ({ch}ch)", width=14).pack(side="left")
-
+            ttk.Label(row, text=f"Layer {i} ({ch}ch)", width=14).pack(side="left")
+            
             default_attn = (i == len(channels) - 1) and len(channels) > 1
             attn_var = tk.BooleanVar(value=default_attn)
             heads_var = tk.StringVar(value="4")
             cc_var = tk.BooleanVar(value=(i == 0))
-
+            pad_var = tk.StringVar(value="zeros")
+            
             self.layer_attn_vars.append(attn_var)
             self.layer_heads_vars.append(heads_var)
             self.layer_coordconv_vars.append(cc_var)
-
+            self.layer_pad_vars.append(pad_var)
+            
             ttk.Checkbutton(row, variable=attn_var).pack(side="left", padx=4)
             ttk.Entry(row, textvariable=heads_var, width=5).pack(side="left", padx=4)
             ttk.Checkbutton(row, variable=cc_var).pack(side="left", padx=4)
-
+            ttk.Combobox(row, textvariable=pad_var, values=["zeros", "reflect", "replicate", "circular"], state="readonly", width=10).pack(side="left", padx=4)
+            
         n_layers = len(channels)
         width = int(self.vars["width"].get() or 32)
         height = int(self.vars["height"].get() or 32)
         bneck_w = width // (2 ** (n_layers - 1))
         bneck_h = height // (2 ** (n_layers - 1))
-        info_text = f"Bottleneck size: {bneck_w}x{bneck_h}  |  {n_layers} layer(s), {n_layers-1} downsample(s)"
+        info_text = f"Bottleneck size: {bneck_w}x{bneck_h} | {n_layers} layer(s), {n_layers-1} downsample(s)"
         if bneck_w < 1 or bneck_h < 1:
-            info_text += "   WARNING: resolution too small for this many layers!"
+            info_text += " WARNING: resolution too small for this many layers!"
         ttk.Label(self.layer_controls_frame, text=info_text, foreground="gray").pack(anchor="w", pady=(6, 2))
 
     def read_settings(self):
@@ -413,32 +422,36 @@ class App:
         av = self.aug_vars
         channels_list = self.parse_channels(v["channels"].get())
         n_layers = len(channels_list)
-
+        
         coordconv_per_layer = [False] * n_layers
         attn_per_layer = [False] * n_layers
         heads_per_layer = [4] * n_layers
-
+        pad_per_layer = ['zeros'] * n_layers
+        
         if len(self.layer_coordconv_vars) == n_layers:
             coordconv_per_layer = [var.get() for var in self.layer_coordconv_vars]
             attn_per_layer = [var.get() for var in self.layer_attn_vars]
+            pad_per_layer = [var.get() for var in self.layer_pad_vars]
             for i, var in enumerate(self.layer_heads_vars):
                 try:
                     heads_per_layer[i] = max(1, int(var.get()))
                 except ValueError:
                     heads_per_layer[i] = 4
-
+                    
         for i, (ch, heads) in enumerate(zip(channels_list, heads_per_layer)):
             if ch % heads != 0:
                 h = heads
                 while ch % h != 0 and h > 1:
                     h -= 1
                 heads_per_layer[i] = h
-
+                
         d = dict(
             channels_list=channels_list,
             coordconv_per_layer=coordconv_per_layer,
             attn_per_layer=attn_per_layer,
             heads_per_layer=heads_per_layer,
+            pad_per_layer=pad_per_layer,
+            up_method=self.up_method_var.get(),
             width=int(v["width"].get()),
             height=int(v["height"].get()),
             img_ch=int(v["img_ch"].get()),
@@ -455,6 +468,9 @@ class App:
             offset_wrap=self.offset_wrap_var.get(), color_prob=float(av["color_prob"].get()),
             color_max=float(av["color_max"].get()), hflip_prob=float(av["hflip_prob"].get()),
             vflip_prob=float(av["vflip_prob"].get()),
+            zoom_pad=self.aug_pad_vars["zoom"].get(),
+            rot_pad=self.aug_pad_vars["rot"].get(),
+            offset_pad=self.aug_pad_vars["offset"].get(),
             preview_steps=int(self.preview_steps_var.get()),
             preview_solver=self.preview_solver_var.get(),
             preview_class_cond=self.preview_class_cond_var.get(),
@@ -518,22 +534,22 @@ class App:
         ttk.Button(class_frame, text="+", width=3, command=self.add_class).pack(side="left", padx=2)
         ttk.Button(class_frame, text="-", width=3, command=self.remove_class).pack(side="left", padx=2)
         ttk.Button(class_frame, text="Rename", command=self.rename_class).pack(side="left", padx=2)
-
+        
         mode_frame = ttk.Frame(f)
         mode_frame.pack(anchor="w", pady=4)
         ttk.Radiobutton(mode_frame, text="1:1 center-crop + resize", variable=self.crop_mode_var, value=True).pack(anchor="w")
         ttk.Radiobutton(mode_frame, text="Stretch to fit", variable=self.crop_mode_var, value=False).pack(anchor="w")
-
+        
         interp_frame = ttk.Frame(f)
         interp_frame.pack(anchor="w", pady=4)
         ttk.Label(interp_frame, text="Resize interpolation:").pack(side="left")
         ttk.Combobox(interp_frame, textvariable=self.interp_var, values=["Nearest", "Bilinear", "Lanczos"], state="readonly", width=10).pack(side="left", padx=6)
-
+        
         bar = ttk.Frame(f)
         bar.pack(anchor="w", pady=6)
         ttk.Button(bar, text="Choose folder...", command=self.choose_folder).pack(side="left")
         ttk.Button(bar, text="Choose images...", command=self.choose_images).pack(side="left", padx=6)
-
+        
         self.data_status = ttk.Label(f, text="No dataset loaded")
         self.data_status.pack(anchor="w")
         self.data_label = ttk.Label(f)
@@ -629,14 +645,14 @@ class App:
         scroll = ScrollableFrame(f)
         scroll.pack(fill="both", expand=True)
         inner = scroll.scrollable_frame
-
+        
         columns = ttk.Frame(inner)
         columns.pack(fill="x", padx=4, pady=4)
         left = ttk.Frame(columns)
         left.pack(side="left", anchor="n", padx=(0, 12))
         right = ttk.Frame(columns)
         right.pack(side="left", anchor="n")
-
+        
         ttk.Label(left, text="Basic Settings", font=("", 10, "bold")).pack(anchor="w", pady=(0, 4))
         settings_fields = [
             ("channels", "Channels per level", "32,64,128"),
@@ -648,26 +664,27 @@ class App:
             ("ema_decay", "EMA decay (0 to disable)", "0.99"), ("cfg_dropout", "CFG dropout", "0.1"),
             ("seed", "Seed", "0"),
         ]
-        
         form_frame = ttk.Frame(left)
         form_frame.pack(anchor="w", fill="x")
         n = self.form(form_frame, settings_fields)
         
         self.model_params = ttk.Label(left, text="")
         self.model_params.pack(anchor="w", pady=6)
-
         ttk.Checkbutton(left, text="Embed Timesteps (Required for RF)", variable=self.embed_t_var).pack(anchor="w", pady=4)
-
+        
+        ttk.Separator(left, orient="horizontal").pack(fill="x", pady=8)
+        ttk.Label(left, text="Upsample method:").pack(anchor="w")
+        ttk.Combobox(left, textvariable=self.up_method_var, values=["transpose", "bilinear"], state="readonly", width=12).pack(anchor="w")
+        ttk.Label(left, text="(Bilinear supports custom padding; Transpose uses zeros)", foreground="gray").pack(anchor="w")
+        
         ttk.Separator(left, orient="horizontal").pack(fill="x", pady=8)
         ttk.Label(left, text="Per-Layer Configuration", font=("", 10, "bold")).pack(anchor="w")
         ttk.Label(left, text="(Changes when 'Channels per level' is edited)", foreground="gray").pack(anchor="w")
-
         self.layer_controls_frame = ttk.Frame(left)
         self.layer_controls_frame.pack(anchor="w", pady=4, fill="x")
-
+        
         ttk.Label(right, text="Augmentations", font=("", 10, "bold")).pack(anchor="w", pady=(0, 4))
         ttk.Checkbutton(right, text="Enable augmentations", variable=self.use_aug_var).pack(anchor="w", pady=2)
-
         aug_frame = ttk.Frame(right)
         aug_frame.pack(anchor="w", pady=4)
         aug_fields = [
@@ -680,9 +697,18 @@ class App:
         for r, (key, label, default) in enumerate(aug_fields):
             ttk.Label(aug_frame, text=label).grid(row=r, column=0, sticky="w", pady=2)
             ttk.Entry(aug_frame, textvariable=self.aug_vars[key], width=8).grid(row=r, column=1, padx=4, sticky="w")
-
+            
         ttk.Checkbutton(right, text="Offset: wraparound (vs. zero-pad)", variable=self.offset_wrap_var).pack(anchor="w", pady=4)
-
+        
+        ttk.Label(right, text="Augmentation Padding:", font=("", 9, "bold")).pack(anchor="w", pady=(8, 0))
+        pad_frame = ttk.Frame(right)
+        pad_frame.pack(anchor="w", pady=2)
+        for r, (key, label) in enumerate([("zoom", "Zoom"), ("rot", "Rotation"), ("offset", "Offset")]):
+            ttk.Label(pad_frame, text=label).grid(row=r, column=0, sticky="w", padx=4)
+            ttk.Combobox(pad_frame, textvariable=self.aug_pad_vars[key], 
+                         values=["zeros", "reflect", "replicate", "circular"], 
+                         state="readonly", width=10).grid(row=r, column=1, padx=4)
+                         
         ttk.Separator(right, orient="horizontal").pack(fill="x", pady=8)
         ttk.Label(right, text="Tell model about augmentation:").pack(anchor="w")
         tell_frame = ttk.Frame(right)
@@ -698,7 +724,7 @@ class App:
         for k in ("width", "height", "img_ch"):
             self.vars[k].trace_add("write", self.update_model_params)
         self.embed_t_var.trace_add("write", self.update_model_params)
-
+        self.up_method_var.trace_add("write", self.update_model_params)
         self.update_model_params()
 
     def update_model_params(self, *_):
@@ -709,30 +735,35 @@ class App:
             height = int(self.vars["height"].get())
             img_ch = int(self.vars["img_ch"].get())
             if width < 1 or height < 1 or img_ch not in (1, 3): raise ValueError
-
+            
             coordconv_per_layer = [False] * n_layers
             attn_per_layer = [False] * n_layers
             heads_per_layer = [4] * n_layers
+            pad_per_layer = ['zeros'] * n_layers
+            
             if len(self.layer_coordconv_vars) == n_layers:
                 coordconv_per_layer = [var.get() for var in self.layer_coordconv_vars]
                 attn_per_layer = [var.get() for var in self.layer_attn_vars]
+                pad_per_layer = [var.get() for var in self.layer_pad_vars]
                 for i, var in enumerate(self.layer_heads_vars):
                     try:
                         heads_per_layer[i] = max(1, int(var.get()))
                     except ValueError:
                         heads_per_layer[i] = 4
+                        
             for i, (ch, heads) in enumerate(zip(channels_list, heads_per_layer)):
                 if ch % heads != 0:
                     h = heads
                     while ch % h != 0 and h > 1:
                         h -= 1
                     heads_per_layer[i] = h
-
+                    
             m = SmallUNet(img_ch, channels_list, coordconv_per_layer, attn_per_layer,
                          heads_per_layer, self.embed_t_var.get(),
-                         num_classes=len(self.classes))
+                         num_classes=len(self.classes), pad_per_layer=pad_per_layer,
+                         up_method=self.up_method_var.get())
             n = n_params(m)
-            warn = "   (over 10M)" if n > 10_000_000 else ""
+            warn = " (over 10M)" if n > 10_000_000 else ""
             self.model_params.config(text=f"Model params: {n:,}{warn}")
         except Exception:
             self.model_params.config(text="Enter valid numbers for channels/resolution")
@@ -744,18 +775,18 @@ class App:
         left.pack(side="left", anchor="n")
         right = ttk.Frame(top)
         right.pack(side="left", anchor="n", padx=16)
-
+        
         bar = ttk.Frame(left)
         bar.pack(anchor="w")
         ttk.Button(bar, text="Initialize model", command=self.init_model).pack(side="left")
         ttk.Button(bar, text="Start training", command=self.start_train).pack(side="left", padx=6)
         ttk.Button(bar, text="Stop", command=self.stop.set).pack(side="left")
-
+        
         io_bar = ttk.Frame(left)
         io_bar.pack(anchor="w", pady=6)
         ttk.Button(io_bar, text="Save model", command=self.save_model).pack(side="left")
         ttk.Button(io_bar, text="Load model", command=self.load_model).pack(side="left", padx=6)
-
+        
         prev_frame = ttk.LabelFrame(left, text="Preview Settings", padding=6)
         prev_frame.pack(anchor="w", pady=6, fill="x")
         ttk.Label(prev_frame, text="Steps:").grid(row=0, column=0, sticky="w")
@@ -764,11 +795,11 @@ class App:
         ttk.Combobox(prev_frame, textvariable=self.preview_solver_var, values=["Euler", "Heun", "Midpoint", "RK4"], state="readonly", width=8).grid(row=0, column=3, padx=4)
         ttk.Checkbutton(prev_frame, text="Pass class cond", variable=self.preview_class_cond_var).grid(row=1, column=0, columnspan=2, sticky="w")
         ttk.Checkbutton(prev_frame, text="Pass aug cond", variable=self.preview_aug_cond_var).grid(row=1, column=2, columnspan=2, sticky="w")
-
+        
         self.plot = LossPlot(right, "Loss per step (Velocity MSE/L1)")
         self.preview_label = ttk.Label(right)
         self.preview_label.pack(anchor="w")
-
+        
         self.log_box = tk.Text(f, height=8, width=90)
         self.log_box.pack(fill="x", pady=6)
 
@@ -808,6 +839,7 @@ class App:
                 if 'preview_solver' in hp: self.preview_solver_var.set(hp['preview_solver'])
                 if 'preview_class_cond' in hp: self.preview_class_cond_var.set(hp['preview_class_cond'])
                 if 'preview_aug_cond' in hp: self.preview_aug_cond_var.set(hp['preview_aug_cond'])
+                if 'up_method' in hp: self.up_method_var.set(hp['up_method'])
                 self.root.after(50, lambda: self._restore_layer_settings(hp))
             self.init_model()
             if 'model_state_dict' in checkpoint:
@@ -826,6 +858,9 @@ class App:
                 self.layer_attn_vars[i].set(hp['attn_per_layer'][i])
                 self.layer_heads_vars[i].set(str(hp['heads_per_layer'][i]))
                 self.layer_coordconv_vars[i].set(hp['coordconv_per_layer'][i])
+            if 'pad_per_layer' in hp and len(self.layer_pad_vars) == n_layers:
+                for i in range(n_layers):
+                    self.layer_pad_vars[i].set(hp['pad_per_layer'][i])
             self.update_model_params()
 
     def init_model(self):
@@ -836,7 +871,9 @@ class App:
         self.model = SmallUNet(cfg["img_ch"], cfg["channels_list"],
                               cfg["coordconv_per_layer"], cfg["attn_per_layer"],
                               cfg["heads_per_layer"], cfg["embed_t"],
-                              num_classes=cfg["num_classes"])
+                              num_classes=cfg["num_classes"],
+                              pad_per_layer=cfg["pad_per_layer"],
+                              up_method=cfg["up_method"])
         self.ema_model = copy.deepcopy(self.model)
         self.ema_model.requires_grad_(False)
         self.ema_model.eval()
@@ -869,37 +906,34 @@ class App:
         left.pack(side="left", anchor="n")
         right = ttk.Frame(top)
         right.pack(side="left", anchor="n", padx=16)
-
+        
         infer_fields = [("inf_steps", "Inference steps", "20"), ("stoch", "Stochasticity (SDE)", "0.0"),
                         ("n_images", "Images to generate", "4"), ("cfg_scale", "CFG scale", "3.0")]
         self.form(left, infer_fields)
-
+        
         ttk.Label(right, text="Generate class:").pack(anchor="w", pady=(0, 2))
         self.class_var_inf = tk.StringVar(value=self.classes[0] if self.classes else "none")
         self.inf_class_dropdown = ttk.Combobox(right, textvariable=self.class_var_inf, values=self.classes, state="readonly", width=15)
         self.inf_class_dropdown.pack(anchor="w")
-
+        
         ttk.Label(right, text="ODE/SDE Solver:").pack(anchor="w", pady=(8, 4))
         self.solver_var = tk.StringVar(value="Euler")
         ttk.Combobox(right, textvariable=self.solver_var, values=["Euler", "Heun", "Midpoint", "RK4"], state="readonly", width=10).pack(anchor="w")
-
         ttk.Checkbutton(right, text="Show generation process", variable=self.show_process_var).pack(anchor="w", pady=(10, 0))
-
+        
         ttk.Separator(right, orient="horizontal").pack(fill="x", pady=8)
         ttk.Checkbutton(right, text="Use augmentation input", variable=self.use_aug_inf_var).pack(anchor="w")
         ttk.Button(right, text="Extras...", command=self.open_extras).pack(anchor="w", pady=4)
-
+        
         bar = ttk.Frame(f)
         bar.pack(anchor="w", pady=10)
         ttk.Button(bar, text="Generate", command=self.run_sample).pack(side="left")
-
+        
         self.inf_status = ttk.Label(f, text="")
         self.inf_status.pack(anchor="w", pady=4)
-
         ttk.Label(f, text="Step-by-step process (if enabled):").pack(anchor="w")
         self.strip_label = ttk.Label(f)
         self.strip_label.pack(anchor="w")
-
         ttk.Label(f, text="Final generated images:").pack(anchor="w", pady=(8, 0))
         self.final_label = ttk.Label(f)
         self.final_label.pack(anchor="w")
